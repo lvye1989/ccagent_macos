@@ -57,6 +57,9 @@ jobs:
           node-version: "22"
           registry-url: "https://registry.npmjs.org"
           package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - run: npm ci
       - run: npm run verify:release
       - name: Verify tag and choose npm channel

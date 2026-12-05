@@ -6,7 +6,7 @@ import { getCCAgentHome, getUserSettingsPath } from "../utils/paths.js";
 import { readJsonSettingsFile, updateUserSettings } from "../utils/settings.js";
 import { getPlatformAccountClient, getPlatformHome } from "../platform/account.js";
 import { normalizeOllamaBaseURL } from "./ollama.js";
-import { DEFAULT_MODEL } from "./api/client.js";
+import { DEFAULT_MODEL } from "./api/providers/modelConfig.js";
 import type { ModelProfile } from "./api/providers/profile.js";
 import { configureAccountModelEnv, localServiceFields, readModelEnvOverrides } from "../platform/localServiceEditor.js";
 import { resolveLocalVisionConnection, resolveLocalTtsConnection } from "./localVisionConnection.js";

@@ -35,6 +35,9 @@ jobs:
         shell: pwsh
         run: |
           node -e "const run=require('node:child_process').execFileSync;const tag=process.env.REQUESTED_TAG;if(!/^v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/.test(tag)||tag!=='v'+require('./package.json').version)throw Error('EXACT_RELEASE_TAG_REQUIRED');const resolve=x=>run('git',['rev-parse','--verify',x],{encoding:'utf8'}).trim();if(resolve('refs/tags/'+tag+'^{commit}')!==resolve('HEAD'))throw Error('RELEASE_TAG_COMMIT_MISMATCH');"
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
       - run: npm ci
       - run: npm run verify:release
       - name: Materialize signing configuration after unprivileged verification

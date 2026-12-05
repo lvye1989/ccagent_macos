@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
-import { mkdtemp, mkdir, writeFile, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { once } from "node:events";
 import { accountHome } from "../platform/account.js";
@@ -18,7 +18,7 @@ import { prepareRequest } from "../services/api/providers/providerStream.js";
 import { localModelOptions } from "../services/localModelOptions.js";
 import type { OfficialServiceRoute } from "../platform/serviceState.js";
 
-const root = await mkdtemp(path.join(os.tmpdir(), "ccagent-env-model-"));
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-env-model-")));
 const savedEnvironment = { ...process.env };
 const cwd = path.join(root, "workspace");
 const calls: { url: string; key?: string; model: string; apiKey?: string }[] = [];

@@ -1,5 +1,6 @@
 import type { ModelProfile, ModelProtocol } from "./profile.js";
 
+export const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-20250514";
 export const DEFAULT_QWEN_MODELS = "qwen3.8-max,qwen3.8-flash";
 export const DEFAULT_QWEN_OMNI_MODEL = "qwen3.8-omni-flash";
 export const DEFAULT_DASHSCOPE_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1";

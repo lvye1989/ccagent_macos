@@ -279,7 +279,6 @@ try {
     "web/workspace-features.css",
     "web/workspace-files.js",
     "web/workspace-picker.css",
-    "web/version-updates.js",
     "web/workspace-picker.js",
   ].sort();
   const packedFiles = dryRun?.[0]?.files.map((file) => file.path).sort() ?? [];

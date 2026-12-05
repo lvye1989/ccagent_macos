@@ -94,9 +94,21 @@ try {
   setSkills([...getInstalledSkills(), ...plugin.skills.map((s) => ({ ...s, name: "plugin:fixture", pluginRoot }))]);
   await command("/agent-skill delete plugin:fixture --yes");
   check(await fs.readFile(path.join(pluginRoot, "unrelated-agent.txt"), "utf8") === "keep" && !await fs.stat(path.join(pluginRoot, "skills", "fixture", "SKILL.md")).then(() => true).catch(() => false), "Deleting a plugin skill preserves its other components");
-  const outside = path.join(root, "outside-SKILL.md"); await fs.writeFile(outside, "---\nname: escape\n---\nKeep this file.");
-  await fs.mkdir(path.join(userSkills, "escape")); await fs.symlink(outside, path.join(userSkills, "escape", "SKILL.md"));
+  const outsideDir = path.join(root, "outside-skill");
+  const escapeDir = path.join(userSkills, "escape");
+  const outside = path.join(outsideDir, "SKILL.md");
+  await fs.mkdir(outsideDir);
+  await fs.writeFile(outside, "---\nname: escape\n---\nKeep this file.");
+  await install(escapeDir, "escape");
   await bootstrapSkills(root);
+  assert.ok(findSkill("escape"));
+  await fs.unlink(path.join(escapeDir, "SKILL.md"));
+  if (process.platform === "win32") {
+    await fs.rmdir(escapeDir);
+    await fs.symlink(outsideDir, escapeDir, "junction");
+  } else {
+    await fs.symlink(outside, path.join(escapeDir, "SKILL.md"));
+  }
   check((await command("/agent-skill delete escape --yes")).includes("outside") && (await fs.readFile(outside, "utf8")).includes("Keep this file"), "Deletion refuses a symlink that resolves outside the installation directory");
 
   const actions = ["List", "beta", "Close", "Open", "Delete", "取消", null, null, null];

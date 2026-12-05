@@ -3,6 +3,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 const MAX_PROCESS_OUTPUT = 1024 * 1024;
 
 function processError(message, code, name = "Error") {
@@ -180,7 +181,16 @@ export function createPluginHost({ root = process.env.CCAGENT_PLUGIN_ROOT,
       try {
         try { await handle.writeFile(json, "utf8"); await handle.sync(); }
         finally { await handle.close(); }
-        await rename(temporary, file);
+        // Windows can briefly lock the destination during another atomic write.
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await rename(temporary, file);
+            break;
+          } catch (error) {
+            if (process.platform !== "win32" || attempt === 3 || !["EPERM", "EACCES", "EBUSY"].includes(error.code)) throw error;
+            await delay(25 * (attempt + 1));
+          }
+        }
       } finally { await rm(temporary, { force: true }); }
     },
   };

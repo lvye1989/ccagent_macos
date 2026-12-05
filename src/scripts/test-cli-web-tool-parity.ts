@@ -186,7 +186,9 @@ try {
     const cli = caseCaptures("cli-" + mode), webRequests = caseCaptures("web-" + mode);
     assert.equal(cli.length, 5); assert.equal(webRequests.length, 5);
     const initial = sortedTools(cli[0]!.tools);
-    assert.deepEqual(new Set(initial.map(tool => tool.function.name)), CORE_TOOL_NAMES, "both entrypoints start with only core schemas");
+    const initialNames = new Set(CORE_TOOL_NAMES);
+    if (mode === "plan") initialNames.add("ExitPlanMode");
+    assert.deepEqual(new Set(initial.map(tool => tool.function.name)), initialNames, "both entrypoints start with core and any active plan controls");
     assert.deepEqual(sortedTools(webRequests[0]!.tools), initial);
     const expected = sortedTools(cli[1]!.tools);
     assert.equal(expected.length, CORE_TOOL_NAMES.size + 7, "only explicitly discovered schemas join the core set");
