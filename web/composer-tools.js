@@ -146,8 +146,12 @@ export function createComposerTools({ api, toast, getWorkspace, getInput, files,
     row("技能和命令", "选择已启用技能或项目命令", "/", () => void commands());
     row(drafts.get(inputId).search ? "关闭网络搜索" : "网络搜索", "发送时使用 WebSearch 检索并附来源", "◎", () => { const draft = drafts.get(inputId); draft.search = !draft.search; render(inputId); $(inputId).focus(); });
     row("计划模式", "先分析方案，使用现有权限控制", "☷", () => {
-      const select = $(inputId === "home-input" ? "home-mode" : "thread-mode-select"); select.value = "plan"; select.dispatchEvent(new Event("change", { bubbles: true }));
-      toast("已选择计划模式"); $(inputId).focus();
+      const select = $(inputId === "home-input" ? "home-mode" : "thread-mode-select");
+      if (select.disabled) return;
+      select.value = "plan";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+      if (inputId === "home-input") toast("已选择计划模式");
+      $(inputId).focus();
     });
     row("插件与 MCP", "管理、连接和启用实际工具", "⊙", () => navigate("plugins"));
     menu.classList.remove("hidden"); anchor.setAttribute("aria-expanded", "true"); position(); menu.querySelector("button")?.focus();

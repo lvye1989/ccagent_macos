@@ -26,9 +26,10 @@ import {
   type UniversalStreamEvent,
   type AnthropicBody,
 } from "llm-bridge";
+import { assembleStreamResult } from "../streamResult.js";
 import { APIError } from "@anthropic-ai/sdk";
 
-import { DEFAULT_MAX_TOKENS } from "../client.js";
+import { requestOutputTokens } from "../client.js";
 import { stabilizeToolDefinitions } from "../toolDefinitions.js";
 import type { StreamRequestParams, StreamResult } from "../streaming.js";
 import type { ModelProfile } from "./profile.js";
@@ -171,7 +172,7 @@ export function prepareRequest(profile: ModelProfile, params: StreamRequestParam
 
   const anthropicBody = {
     model: profile.model,
-    max_tokens: profile.platformService ? Math.min(profile.maxTokens ?? DEFAULT_MAX_TOKENS, params.maxTokens ?? profile.maxTokens ?? DEFAULT_MAX_TOKENS) : profile.maxTokens ?? params.maxTokens ?? DEFAULT_MAX_TOKENS,
+    max_tokens: requestOutputTokens(profile, params.maxTokens),
     messages: params.messages,
     ...(params.system ? { system: params.system } : {}),
     ...(params.tools && params.tools.length > 0 ? { tools: stabilizeToolDefinitions(params.tools) } : {}),
@@ -357,7 +358,7 @@ export async function* streamViaProvider(
   });
 
   let response = profile.platformService ? await (await getPlatformGatewayClient()).call(profile.protocol === "openai-responses" ? "responses" : "chat/completions", prepared.body, {
-    requestId: params.platformRequestId, signal: params.signal,
+    requestId: params.platformRequestId, signal: params.signal, onReceipt: params.onPlatformReceipt,
   }) : await fetch(prepared.url, {
     method: "POST",
     headers: prepared.headers,
@@ -581,9 +582,9 @@ export async function* streamViaProvider(
   // The agentic loop only executes tools when stopReason === "tool_use".
   // Provider finish reasons are unreliable here (OpenAI may say "stop" while
   // emitting tool_calls; Gemini says "STOP"), so derive it from the assembled
-  // content: any tool_use block forces a tool-execution turn.
+  // content for ordinary completions. An explicit length limit takes priority.
   const hasToolUse = contentBlocks.some((b) => b.type === "tool_use");
-  const stopReason = hasToolUse ? "tool_use" : normalizeStopReason(rawStopReason);
+  const stopReason = normalizeStopReason(rawStopReason, hasToolUse);
 
   yield { type: "message_done", stopReason, usage };
 
@@ -593,11 +594,7 @@ export async function* streamViaProvider(
     blockCount: contentBlocks.length,
   });
 
-  return {
-    assistantMessage: { role: "assistant", content: contentBlocks },
-    usage,
-    stopReason,
-  };
+  return assembleStreamResult(contentBlocks, usage, stopReason);
 }
 
 /**

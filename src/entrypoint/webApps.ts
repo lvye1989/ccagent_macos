@@ -12,6 +12,7 @@ import type { McpServerConfig } from "../types/mcp.js";
 import { buildPhotoshopMcpConfig } from "../services/mcp/photoshop.js";
 import { buildComfyuiMcpConfig } from "../services/mcp/comfyui.js";
 import { buildSketchupMcpConfig } from "../services/mcp/sketchup.js";
+import { buildSshNodeMcpConfig } from "../services/mcp/sshNode.js";
 import { buildFigmaMcpConfig } from "../services/mcp/figma.js";
 import { buildAutocadMcpConfig, removeAutocadMcpConfig } from "../services/mcp/autocad.js";
 import { clearBrowserMcpOAuthCredentials } from "../services/mcp/browserOAuth.js";
@@ -20,6 +21,7 @@ type App = { id: string; name: string; description: string; category: string; au
 export const CANVA_MCP_URL = "https://api.canva.com/connect/v1/mcp";
 export const DEFAULT_CANVA_REDIRECT_URI = "http://127.0.0.1:53683/oauth/callback";
 export const COMMON_APPS: readonly App[] = [
+  { id: "ssh-node", name: "SSH Node", description: "查看 SSHNODE 的工作空间、节点和任务状态", category: "开发", auth: "local", url: "", help: "", note: "复用与 CCAGENT 同一台电脑上的 SSH Node 客户端及工作空间。请先打开 SSH Node 完成节点配置。SSH 凭据和主机信任由 SSH Node 管理。" },
   { id: "canva", name: "Canva（可画）", description: "授权连接 Canva，调用账号可用的设计工具", category: "设计", auth: "oauth", url: "https://www.canva.com/", help: "https://www.canva.dev/docs/apps/mcp/access/", note: "使用 Canva 官方 MCP。需先在 Canva 开发者门户创建应用、启用 Canva MCP 并登记回调地址，再填写 Client ID / Secret 并点击授权连接。可用功能与账号及服务实际返回的工具有关；添加配置后尚未授权不代表已连接。" },
   { id: "figma", name: "Figma", description: "读取桌面版 Figma 的设计上下文、组件与布局", category: "设计", auth: "local", url: "https://www.figma.com/", help: "https://developers.figma.com/docs/figma-mcp-server/local-server-installation/", note: "使用 Figma 官方桌面 MCP。先启动桌面版，在 Dev Mode 中启用 MCP Server，默认地址 http://127.0.0.1:3845/mcp。需要适用套餐及 Dev / Full 席位。桌面 MCP 提供设计上下文读取，不支持写入画布；无需填写 API Key。" },
   { id: "autocad", name: "AutoCAD", description: "连接本机 AutoCAD，操作二维图纸并导出 CAD 成果", category: "建模", auth: "local", url: "https://www.autodesk.com/products/autocad/overview", help: "https://github.com/C48H74/autocad-mcp", note: "采用社区 MIT 开源 C48H74/autocad-mcp 0.3.1 固定提交，支持 Windows COM 与 DXF 模式。需选择专用 CAD 文件夹；未指定已安装程序时通过 uvx 下载依赖及 Python 3.11。默认连接 AutoCAD 2025，关闭自动启动和 Lisp。DXF / PDF 等文件导出受所选目录限制；原生 COM 操作直接作用于当前打开的图纸，操作前请核对。请自行启动 AutoCAD 并打开图纸；本机 2020 / 2025 绘图兼容性尚未实测。DWG 仅支持已有文件原位保存。" },
@@ -112,7 +114,11 @@ export async function changeWebApp(workspace: string, body: Record<string, unkno
       };
       let server: McpServerConfig;
       if (app.auth === "local") {
-        if (app.id === "sketchup") server = await buildSketchupMcpConfig(credentials);
+        if (app.id === "ssh-node") {
+          if (Object.keys(credentials).length) throw new Error("SSH Node 连接使用本机配置，无需填写凭据或命令。");
+          if (effective["ssh-node"] || getMcpRegistryEntry("ssh-node")) throw new Error("已存在 SSH Node MCP 连接。可继续在 MCP 管理中使用该连接。");
+          server = await buildSshNodeMcpConfig();
+        } else if (app.id === "sketchup") server = await buildSketchupMcpConfig(credentials);
         else if (app.id === "comfyui") server = await buildComfyuiMcpConfig(credentials);
         else if (app.id === "figma") server = buildFigmaMcpConfig(credentials);
         else if (app.id === "autocad") server = createdAutocad = await buildAutocadMcpConfig(credentials);

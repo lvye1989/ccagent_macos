@@ -23,7 +23,7 @@
  */
 
 import { runChildAgent } from "./runAgent.js";
-import type { AgentDefinition } from "./types.js";
+import { agentRunFailure, type AgentDefinition } from "./types.js";
 import {
   completeAsyncAgent,
   failAsyncAgent,
@@ -238,12 +238,11 @@ export async function runAsyncAgentLifecycle(
     const worktreeFinal = await cleanupWorktreeIfNeeded(params.worktreeInfo);
 
     const durationMs = Date.now() - startTime;
-    const modelFailed = result.reason === "model_error";
-    const modelError = result.modelError ?? "The model request failed before completion.";
-    if (modelFailed) {
+    const failure = agentRunFailure(result);
+    if (failure) {
       await appendTaskOutput(entry.outputFile, {
         type: "failed",
-        error: modelError,
+        error: failure,
         durationMs,
       });
     } else {
@@ -263,7 +262,7 @@ export async function runAsyncAgentLifecycle(
     // different status in the notification so the parent doesn't
     // mistake an ESC'd run for a successful completion.
     const status: "completed" | "failed" | "killed" =
-      result.reason === "aborted" ? "killed" : modelFailed ? "failed" : "completed";
+      result.reason === "aborted" ? "killed" : failure ? "failed" : "completed";
 
     enqueuePendingNotification({
       mode: "task-notification",
@@ -275,7 +274,7 @@ export async function runAsyncAgentLifecycle(
         ...(entry.description ? { description: entry.description } : {}),
         outputFile: entry.outputFile,
         finalText: result.finalText,
-        ...(modelFailed ? { error: modelError } : {}),
+        ...(failure ? { error: failure } : {}),
         durationMs,
         totalTokens: result.totalTokens,
         toolUseCount: result.totalToolUseCount,

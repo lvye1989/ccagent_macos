@@ -16,10 +16,11 @@ import { folderIcon } from "./app-icons.js";
 
 const $ = (id) => document.getElementById(id);
 const initialWorkspace = new URLSearchParams(location.search).get("workspace") || "";
-const state = { workspace: initialWorkspace, model: "", mode: "default", selectedModel: "", availableModels: [], version: "", sessions: [], changes: [], sessionId: null, temporary: false, source: null, busy: false, pending: null, view: "tasks", composeMode: "work", activity: "changes", streamNode: null, toolNodes: new Map(), toolGroupNode: null, execution: null, executionNode: null, executionTimer: null, serverClockOffset: 0, storageWarningShown: false };
+const state = { workspace: initialWorkspace, model: "", mode: "default", selectedModel: "", availableModels: [], localMain: false, version: "", sessions: [], changes: [], sessionId: null, temporary: false, source: null, busy: false, pending: null, view: "tasks", composeMode: "work", activity: "changes", streamNode: null, toolNodes: new Map(), toolGroupNode: null, execution: null, executionNode: null, executionTimer: null, serverClockOffset: 0, storageWarningShown: false };
 let toastTimer;
 let sessionListRequest = 0;
 let openingSession = null;
+let modeChange = null;
 let sessionRecoveryTimer = null;
 let sessionRecoveryAttempt = 0;
 const deletingSessions = new Set();
@@ -416,7 +417,7 @@ function messageText(message) {
 }
 
 function appendTimeline(row) {
-  $("timeline").insertBefore(row, $("thread-progress"));
+  $("timeline").append(row);
 }
 
 function addUser(text) {
@@ -781,7 +782,7 @@ function toolResultDetail(row, detail) {
 }
 
 function updateTool(tool) {
-  const status = tool.completedAt ? tool.outcome === "handoff" ? "已暂停" : tool.isError ? "失败" : "已完成"
+  const status = tool.completedAt ? tool.outcome === "discarded" ? "未执行（输出达到上限）" : tool.outcome === "handoff" ? "已暂停" : tool.isError ? "失败" : "已完成"
     : state.execution?.completedAt ? tool.phase === "preparing" ? "未执行" : state.execution.reason === "aborted" ? "已停止" : "结果待确认"
     : tool.phase === "preparing" ? "准备调用" : "调用中";
   const row = addTool(tool.id, tool.name, status);
@@ -797,7 +798,6 @@ function updateTool(tool) {
     detail.hidden = !detail.textContent;
   }
   toolResultDetail(row, tool.detail);
-  syncToolGroup();
 }
 
 function executionTime(value) {
@@ -838,6 +838,8 @@ function elapsedLabel(milliseconds) {
   if (seconds >= 60) return `${Math.floor(seconds / 60)}分 ${seconds % 60}秒`;
   return `${seconds}秒`;
 }
+
+function stageDuration(ms) { return ms < 1000 ? Math.max(0, Math.round(ms)) + "毫秒" : elapsedLabel(ms); }
 
 function createActivityNode(after) {
   const row = document.createElement("div");
@@ -908,7 +910,12 @@ function syncExecutionClock() {
   const start = executionTime(execution.startedAt);
   const end = executionTime(execution.completedAt);
   state.executionNode.querySelector(".turn-elapsed").textContent = start === null ? "本轮执行" : `已处理 ${elapsedLabel((end ?? Date.now() + state.serverClockOffset) - start)}`;
-  const terminal = { aborted: "已停止", completed: "已完成", max_turns: "已达轮数上限", model_error: "模型回复中断" };
+  const timings = execution.timings;
+  if (execution.completedAt && timings) {
+    state.executionNode.querySelector(".turn-elapsed").textContent +=
+      ` · 排队 ${stageDuration(timings.queueMs)} · 模型 ${stageDuration(timings.modelMs)} · 工具 ${stageDuration(timings.toolsMs)} · 摘要 ${stageDuration(timings.summaryMs)}`;
+  }
+  const terminal = { aborted: "已停止", completed: "已完成", max_turns: "已达轮数上限", output_limit: "模型连续达到单次输出上限", model_error: "模型回复中断", delivery_review_failed: "交付前全稿核查未通过", blocking_limit: "已达上下文上限", stopped_before_request: "已在发送请求前停止" };
   state.executionNode.querySelector(".turn-outcome").textContent = execution.completedAt ? terminal[execution.reason] || "执行失败" : "执行中";
   state.executionNode.classList.toggle("turn-active", !execution.completedAt);
   syncToolGroup();
@@ -917,7 +924,8 @@ function syncExecutionClock() {
 function restoreExecution(execution, serverTime) {
   clearInterval(state.executionTimer);
   state.executionTimer = null;
-  state.execution = execution ? { ...execution, tools: [...(execution.tools || [])] } : null;
+  const notice = state.execution?.id === execution?.id ? state.execution?.notice : undefined;
+  state.execution = execution ? { ...execution, tools: [...(execution.tools || [])], notice } : null;
   const server = executionTime(serverTime);
   if (server !== null) state.serverClockOffset = server - Date.now();
   if (!execution) {
@@ -1012,7 +1020,7 @@ function renderStoredMessages(messages) {
   state.execution = null;
   state.executionNode = null;
   state.toolGroupNode = null;
-  $("timeline").replaceChildren($("thread-progress"));
+  $("timeline").replaceChildren();
   clearStream();
   state.toolNodes.clear();
   for (const message of messages) {
@@ -1053,37 +1061,110 @@ function renderStoredMessages(messages) {
   }
 }
 
+const quotaGuidance = {
+  INSUFFICIENT_BALANCE: "钱包可用余额不足，请在用户中心补足余额后继续。",
+  KEY_LIMIT_EXCEEDED: "平台 Key 的剩余额度不足，请在用户中心调整该 Key 的限额后继续。",
+  UPSTREAM_INSUFFICIENT_BALANCE: "模型供应商额度不足，请联系管理员补充供应商额度后继续。",
+};
+
+function setResumableTurn(turnId) {
+  if (state.resumableTurnId !== turnId) $("thread-continue").disabled = false;
+  state.resumableTurnId = turnId;
+}
+
 function syncThreadProgress() {
-  const terminal = { model_error: "模型回复中断，已完成的操作已保留", error: "本轮中断，请核对已完成的操作后继续", aborted: "已停止", max_turns: "已达执行轮数上限", incomplete: "上次执行未完成，请核对执行记录" };
-  const activeTools = (state.execution?.tools || []).filter((tool) => !tool.completedAt);
-  const tools = activeTools.slice(0, 2).map((tool) => `${toolLabel(tool.name)} · ${tool.name}`).join("、");
+  const terminal = { model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留，请查看核查记录", error: "本轮中断，请核对已完成的操作后继续", aborted: "已停止", max_turns: "已达执行轮数上限", output_limit: "模型连续达到单次输出上限，分段续作未完成，工作稿已保留", blocking_limit: "上下文已达上限，可输入 /compact 压缩后继续", stopped_before_request: "模型请求发送前已停止，请查看执行记录", incomplete: "上次执行未完成，请核对执行记录" };
+  const execution = state.execution;
+  const activeTools = execution?.completedAt ? [] : (execution?.tools || []).filter(tool => !tool.completedAt);
+  const currentTool = activeTools.findLast(tool => tool.phase === "running") || activeTools.at(-1);
+  const tools = activeTools.slice(0, 2).map(({ name }) => {
+    const label = toolLabel(name);
+    return label === name ? name : `${label} · ${name}`;
+  }).join("、");
   const current = state.pending ? state.pending.kind === "question" ? "等待你的回答" : "等待你的批准"
     : activeTools.length ? `${activeTools.every(tool => tool.phase === "preparing") ? "准备调用" : "正在调用"}：${tools}${activeTools.length > 2 ? ` 等 ${activeTools.length} 项工具` : ""}`
-    : state.streamNode ? "正在生成回复" : state.execution?.tools.length ? "正在整理结果" : "Thinking";
+    : state.streamNode ? "正在生成回复" : execution?.tools.length ? "正在整理结果" : "正在思考";
   const text = state.busy ? current : terminal[state.lastTurnReason] || "";
-  $("thread-status-label").textContent = text;
-  $("thread-progress").classList.toggle("hidden", !text || Boolean(state.busy && state.executionNode));
+  const failure = !state.busy && state.lastTurnReason === "model_error" ? state.lastTurnFailure : null;
+  const quota = failure?.source === "gateway" && Object.hasOwn(quotaGuidance, failure.code) ? quotaGuidance[failure.code] : "";
+  const needsBillingReview = failure && ["pending", "held", "unverified"].includes(failure.billingStatus);
+  const guidance = quota || (needsBillingReview ? "请先在用户中心核对原调用的处理和扣费状态。" : failure?.legacy ? "请先核对原调用状态和已完成的操作。" : "");
+  const service = failure?.source === "gateway" ? "官方服务" : failure?.source === "provider" ? "模型服务" : "";
+  const detail = failure ? [guidance, failure.step > 0 && `第 ${failure.step} 次模型请求`, service, failure.httpStatus && `HTTP ${failure.httpStatus}`,
+    failure.code, failure.requestId && `请求编号 ${failure.requestId}`].filter(Boolean).join(" · ")
+    : state.busy && !state.pending ? execution?.notice || currentTool?.progress || currentTool?.summary : "";
+  $("thread-continue").hidden = !state.resumableTurnId;
+  $("thread-continue").textContent = quota ? "继续上次任务" : "核对后继续";
+  const label = $("thread-status-label"), detailNode = $("thread-status-detail");
+  detailNode.classList.toggle("request-failure", Boolean(failure));
+  const detailText = typeof detail === "string" ? detail.trim().slice(0, 300) : "";
+  if (label.textContent !== text) label.textContent = text;
+  if (detailNode.textContent !== detailText) {
+    detailNode.textContent = detailText;
+    detailNode.title = detailText;
+  }
+  detailNode.hidden = !detailText;
+  $("thread-progress").classList.toggle("hidden", !text);
   $("thread-status-dot").classList.toggle("busy", state.busy && Boolean(text));
   $("thread-status-dot").classList.toggle("hidden", !state.busy);
-  syncExecutionClock();
-  syncToolGroup();
+  if (execution && state.executionNode) syncExecutionClock();
+  else syncToolGroup();
 }
 
 function setBusy(busy) {
   if (busy) voiceUI.stopDictation();
   state.busy = busy;
   customizationUI.syncBusy(busy);
-  if (busy) state.lastTurnReason = null;
+  if (busy) { state.lastTurnReason = null; state.lastTurnFailure = null; setResumableTurn(null); }
   syncThreadProgress();
   if (busy) scrollTimeline();
   $("stop-button").classList.toggle("hidden", !busy);
   $("thread-send").disabled = busy;
   $("thread-input").disabled = busy;
   $("thread-model-select").disabled = busy || !state.availableModels.some((item) => item.available);
-  $("thread-mode-select").disabled = busy;
   for (const id of ["home-effort", "thread-effort", "thread-dictate"]) $(id).disabled = busy;
   composerTools.sync();
   renderActivity();
+}
+
+function syncSessionMode() {
+  for (const id of ["thread-mode-select", "interaction-mode-select"]) {
+    const select = $(id);
+    select.value = state.mode;
+    select.disabled = !state.sessionId || Boolean(modeChange);
+    select.setAttribute("aria-busy", String(Boolean(modeChange)));
+  }
+  const updatingApproval = Boolean(modeChange) && state.pending?.kind === "permission";
+  $("interaction-allow").disabled = $("interaction-deny").disabled = updatingApproval;
+}
+
+function receiveSessionMode(mode) {
+  state.mode = mode;
+  if (modeChange?.mode === mode) modeChange.observed = true;
+  syncSessionMode();
+}
+
+async function changeSessionMode(event) {
+  const mode = event.target.value;
+  if (!state.sessionId || modeChange || mode === state.mode) { syncSessionMode(); return; }
+  const change = { mode, sessionId: state.sessionId, observed: false };
+  modeChange = change;
+  $("interaction-mode-error").hidden = true;
+  syncSessionMode();
+  try {
+    const result = await api(`/api/sessions/${change.sessionId}/mode`, { method: "POST", body: JSON.stringify({ mode }) });
+    // An SSE acknowledgement can be followed by another tab's change before the HTTP response arrives.
+    if (modeChange === change && !change.observed) state.mode = result.mode;
+  } catch (error) {
+    if (modeChange === change) {
+      if (state.pending) {
+        $("interaction-mode-error").textContent = error.message;
+        $("interaction-mode-error").hidden = false;
+      } else toast(error.message);
+    }
+  } finally {
+    if (modeChange === change) { modeChange = null; syncSessionMode(); }
+  }
 }
 
 function modelLabel(id) {
@@ -1122,12 +1203,24 @@ function syncModelSelectors() {
 async function refreshModels() {
   try {
     const data = await api("/api/models");
+    const wasLocal = state.localMain;
+    state.localMain = Boolean(data.localMain);
     state.availableModels = data.models.filter((item) => item.mainModelSelectable !== false);
-    if (!state.selectedModel || !state.availableModels.some((item) => item.id === state.selectedModel && item.available)) {
+    if (state.localMain) {
+      state.selectedModel = data.defaultModel;
+      state.model = data.defaultModel;
+    } else if (!state.selectedModel || !state.availableModels.some((item) => item.id === state.selectedModel && item.available)) {
       const requested = state.selectedModel || data.defaultModel;
       const auxiliary = data.models.some((item) => item.id === requested && item.mainModelSelectable === false);
       state.selectedModel = requested?.startsWith("ccagent:") && !auxiliary ? requested : state.availableModels.find((item) => item.id === data.defaultModel && item.available)?.id
         || state.availableModels.find((item) => item.available)?.id || "";
+    }
+    if (wasLocal && !state.localMain && state.sessionId) {
+      const id = state.sessionId;
+      const session = await api(`/api/sessions/${id}`);
+      if (state.sessionId === id && !state.localMain) state.model = session.model;
+    } else if (wasLocal && !state.localMain) {
+      state.model = state.selectedModel;
     }
     syncModelSelectors();
   } catch (error) { toast(`无法载入模型：${error.message}`); }
@@ -1135,12 +1228,14 @@ async function refreshModels() {
 
 function showInteraction(pending) {
   state.pending = pending;
+  $("interaction-mode-error").hidden = true;
+  syncSessionMode();
   syncThreadProgress();
   const request = pending.request;
   const question = pending.kind === "question";
   $("interaction-eyebrow").textContent = question ? "需要你的回答" : "需要你的批准";
   $("interaction-title").textContent = question ? "回答问题" : `允许 ${request.toolName}？`;
-  $("interaction-summary").textContent = question ? "请逐项选择回答。" : request.summary;
+  $("interaction-summary").textContent = question ? "请逐项选择回答。" : [request.summary, request.requiresHumanReview && request.risk].filter(Boolean).join("\n");
   $("interaction-detail").textContent = question ? "" : JSON.stringify(request.input, null, 2);
   $("interaction-detail").classList.toggle("hidden", question);
   $("interaction-allow").textContent = question ? "提交回答" : "允许一次";
@@ -1174,7 +1269,8 @@ function showInteraction(pending) {
 
 async function answerInteraction(allow) {
   const pending = state.pending;
-  if (!pending || !state.sessionId) return;
+  const sessionId = state.sessionId;
+  if (!pending || !sessionId || (modeChange && pending.kind === "permission")) return;
   let body;
   if (pending.kind === "permission") body = { id: pending.id, decision: allow ? "allow_once" : "deny" };
   else if (!allow) body = { id: pending.id, answers: null };
@@ -1188,11 +1284,12 @@ async function answerInteraction(allow) {
     body = { id: pending.id, answers };
   }
   try {
-    await api(`/api/sessions/${state.sessionId}/respond`, { method: "POST", body: JSON.stringify(body) });
+    await api(`/api/sessions/${sessionId}/respond`, { method: "POST", body: JSON.stringify(body) });
+    if (state.sessionId !== sessionId || state.pending?.id !== pending.id) return;
     state.pending = null;
     syncThreadProgress();
     $("interaction-overlay").classList.add("hidden");
-  } catch (error) { toast(error.message); }
+  } catch (error) { if (state.sessionId === sessionId && state.pending?.id === pending.id) toast(error.message); }
 }
 
 function handleEvent(event) {
@@ -1216,14 +1313,25 @@ function handleEvent(event) {
       break;
     case "user": addUser(event.text); break;
     case "text": appendStream(event.text); break;
-    case "stream_restart": clearStream(); break;
+    case "stream_restart":
+      if (event.reason === "output_limit_continuation" || event.reason === "presentation_expansion_fallback") {
+        for (const tool of state.execution?.tools || []) {
+          if (tool.phase !== "preparing" || tool.completedAt) continue;
+          tool.outcome = "discarded";
+          tool.completedAt = event.timestamp;
+          updateTool(tool);
+        }
+      }
+      clearStream();
+      break;
     case "assistant": clearStream(); addAssistant(messageText(event.message)); break;
     case "model_file": addModelFile(event.file); scrollTimeline(); break;
     case "model": state.model = event.model; syncModelSelectors(); break;
-    case "mode": state.mode = event.mode; $("thread-mode-select").value = event.mode; break;
+    case "mode": receiveSessionMode(event.mode); break;
     case "team": customizationUI.setSessionTeam(event.team); break;
     case "tool_preparing":
     case "tool_start": {
+      if (state.execution) state.execution.notice = undefined;
       if (state.execution && !state.execution.tools.some((tool) => tool.id === event.id)) state.execution.tools.push({ id: event.id, name: event.name, startedAt: event.timestamp, completedAt: null });
       const tool = state.execution?.tools.find((tool) => tool.id === event.id);
       if (tool) tool.phase = event.type === "tool_preparing" ? "preparing" : "running";
@@ -1235,7 +1343,13 @@ function handleEvent(event) {
     }
     case "tool_progress": {
       const tool = state.execution?.tools.find(tool => tool.id === event.id);
-      if (tool && !tool.completedAt && !state.execution.completedAt) { tool.progress = event.detail; updateTool(tool); scrollTimeline(); }
+      if (tool && !tool.completedAt && !state.execution.completedAt) {
+        state.execution.notice = undefined;
+        tool.progress = event.detail;
+        updateTool(tool);
+        syncThreadProgress();
+        scrollTimeline();
+      }
       break;
     }
     case "tool_result": {
@@ -1257,25 +1371,44 @@ function handleEvent(event) {
       syncThreadProgress();
       break;
     }
-    case "notice": addNotice(event.message, event.tone === "error"); break;
+    case "notice":
+      if (state.execution && !state.execution.completedAt) {
+        state.execution.notice = event.message;
+        syncThreadProgress();
+      }
+      addNotice(event.message, event.tone === "error");
+      break;
     case "interaction": showInteraction(event); break;
-    case "interaction_resolved": state.pending = null; $("interaction-overlay").classList.add("hidden"); syncThreadProgress(); break;
+    case "interaction_resolved":
+      if (state.pending?.id !== event.id) break;
+      state.pending = null;
+      $("interaction-overlay").classList.add("hidden");
+      syncThreadProgress();
+      break;
     case "session_snapshot_required":
       // A bounded event log cannot reconstruct missing replies or approvals.
       // Reload state without submitting a prompt or restarting the task.
       if (state.sessionId && !openingSession) void openSession(state.sessionId, undefined, true);
       break;
     case "execution_state":
+      if (!event.execution && state.execution && state.busy && event.lastTurnReason && event.lastTurnReason !== "incomplete") {
+        // The worker finished while disconnected. Reload the transcript to recover the last replies and tool results.
+        if (!openingSession) void openSession(state.sessionId, undefined, true);
+        break;
+      }
       if (event.execution && state.execution && event.execution.id !== state.execution.id) {
         // The bounded replay buffer may omit a newer turn's start and user message.
         if (!openingSession) void openSession(state.sessionId, undefined, true);
         break;
       }
       restoreExecution(event.execution, event.serverTime);
+      if ("lastTurnFailure" in event) state.lastTurnFailure = event.lastTurnFailure;
+      if ("resumableTurnId" in event) setResumableTurn(event.resumableTurnId);
       if (event.execution) { state.lastTurnReason = event.execution.reason; setBusy(!event.execution.completedAt); }
       else {
+        if (event.lastTurnReason) state.lastTurnReason = event.lastTurnReason;
         if (state.busy) {
-          state.lastTurnReason = "incomplete";
+          state.lastTurnReason = event.lastTurnReason || "incomplete";
           state.pending = null;
           $("interaction-overlay").classList.add("hidden");
           for (const row of state.toolNodes.values()) {
@@ -1291,11 +1424,14 @@ function handleEvent(event) {
       break;
     case "turn_complete":
       state.lastTurnReason = event.reason;
+      state.lastTurnFailure = event.lastTurnFailure || null;
+      setResumableTurn(event.resumableTurnId || null);
       clearInterval(state.executionTimer);
       state.executionTimer = null;
       if (state.execution) {
         state.execution.completedAt = event.completedAt || event.timestamp || new Date(Date.now() + state.serverClockOffset).toISOString();
         state.execution.reason = event.reason;
+        state.execution.timings = event.timings;
         for (const tool of state.execution.tools) updateTool(tool);
       }
       for (const row of state.toolNodes.values()) {
@@ -1306,7 +1442,7 @@ function handleEvent(event) {
       $("interaction-overlay").classList.add("hidden");
       finishStream(); setBusy(false); refreshSessions(); refreshChanges();
       syncToolGroup(true);
-      if (event.reason && event.reason !== "completed") toast({ model_error: "模型回复中断，已完成的操作已保留", aborted: "已停止", max_turns: "已达执行轮数上限" }[event.reason] || "本轮执行中断，请查看执行记录");
+      if (event.reason && event.reason !== "completed") toast({ model_error: "模型回复中断，已完成的操作已保留", delivery_review_failed: "交付前全稿核查未通过，工作稿已保留", output_limit: "模型连续达到单次输出上限", aborted: "已停止", max_turns: "已达执行轮数上限" }[event.reason] || "本轮执行中断，请查看执行记录");
       break;
   }
 }
@@ -1331,15 +1467,15 @@ async function openSession(id, initialSnapshot, recovery = false) {
     previousSource?.close();
     state.source = null;
     sessionRecoveryAttempt = 0;
+    if (modeChange && modeChange.sessionId !== id) modeChange = null;
     state.sessionId = id;
     state.temporary = data.temporary === true;
     $("thread-view").classList.toggle("temporary-thread", state.temporary);
     $("thread-privacy").classList.toggle("hidden", !state.temporary);
     $("thread-composer-workspace").textContent = shortWorkspace();
     state.model = data.model;
-    state.mode = data.mode;
+    receiveSessionMode(data.mode);
     customizationUI.setSessionTeam(data.team);
-    $("thread-mode-select").value = data.mode;
     syncModelSelectors();
     browserUI.restore(data.browserUrl);
     state.pending = null;
@@ -1349,6 +1485,8 @@ async function openSession(id, initialSnapshot, recovery = false) {
     restoreExecution(data.execution, data.serverTime);
     for (const notice of data.recentNotices || []) addNotice(notice.message, notice.tone === "error");
     const lastContent = data.messages.at(-1)?.content;
+    state.lastTurnFailure = data.lastTurnFailure || null;
+    setResumableTurn(data.resumableTurnId || null);
     state.lastTurnReason = data.lastTurnReason || (!data.busy && Array.isArray(lastContent) && lastContent.some((block) => block.type === "tool_use" || block.type === "tool_result") ? "incomplete" : null);
     setBusy(data.busy);
     if (data.pending) showInteraction(data.pending);
@@ -1395,6 +1533,7 @@ async function openSession(id, initialSnapshot, recovery = false) {
 
 async function submit(text, mode) {
   if (state.switchingWorkspace) return false;
+  if (modeChange && state.view === "thread") { toast("正在切换权限模式，请稍后发送。"); return false; }
   const inputId = state.view === "thread" ? "thread-input" : "home-input";
   const input = composerTools.prepare(text.trim(), inputId);
   if (!input) return false;
@@ -1483,7 +1622,7 @@ async function refreshSessions() {
       composerTools.workspaceChanged();
       $("home-input").value = "";
       $("thread-input").value = "";
-      $("timeline").replaceChildren($("thread-progress"));
+      $("timeline").replaceChildren();
       $("diff-view").classList.add("hidden");
       renderSessions();
       renderChanges();
@@ -1524,7 +1663,12 @@ function clearOpenSession() {
   state.executionNode = null;
   state.toolGroupNode = null;
   state.sessionId = null;
+  modeChange = null;
+  syncSessionMode();
   state.temporary = false;
+  state.lastTurnReason = null;
+  state.lastTurnFailure = null;
+  setResumableTurn(null);
   state.pending = null;
   $("interaction-overlay").classList.add("hidden");
   setBusy(false);
@@ -1566,7 +1710,7 @@ async function selectWorkspace(folder) {
       $("home-input").value = draft?.home || "";
       $("thread-input").value = draft?.thread || "";
       composerTools.sync();
-      $("timeline").replaceChildren($("thread-progress"));
+      $("timeline").replaceChildren();
       $("diff-view").classList.add("hidden");
       renderSessions();
       renderChanges();
@@ -1621,6 +1765,28 @@ function installHandlers() {
   document.querySelectorAll(".activity-tab").forEach((button) => button.addEventListener("click", () => { state.activity = button.dataset.activity; renderActivity(); }));
   $("home-form").addEventListener("submit", (event) => { event.preventDefault(); submit($("home-input").value, $("home-mode").value); });
   $("thread-form").addEventListener("submit", (event) => { event.preventDefault(); if (!state.busy) submit($("thread-input").value); });
+  $("thread-continue").addEventListener("click", async () => {
+    const button = $("thread-continue"), sessionId = state.sessionId, resumeTurnId = state.resumableTurnId;
+    if (!sessionId || !resumeTurnId || state.busy || button.disabled || button.hidden) return;
+    button.disabled = true;
+    try {
+      await api(`/api/sessions/${sessionId}/messages`, { method: "POST", body: JSON.stringify({
+        resumeTurnId, text: "继续上次未完成的任务。请沿用对话中已完成的工具结果，从中断处继续；如果某项操作的结果未知，请先核对再决定下一步。",
+      }) });
+    } catch (error) {
+      if (state.sessionId !== sessionId) return;
+      if (error.code === "STALE_RESUME") {
+        setResumableTurn(null);
+        syncThreadProgress();
+        void openSession(sessionId, undefined, true);
+        toast(error.message);
+        return;
+      }
+      button.disabled = false;
+      if (error.conflict) showTaskConflict(error.conflict);
+      toast(error.message);
+    }
+  });
   $("home-model").addEventListener("change", (event) => { state.selectedModel = event.target.value; syncModelSelectors(); });
   $("thread-model-select").addEventListener("change", async (event) => {
     const selected = event.target.value;
@@ -1631,14 +1797,9 @@ function installHandlers() {
       syncModelSelectors();
     } catch (error) { syncModelSelectors(); toast(error.message); }
   });
-  $("thread-mode-select").addEventListener("change", async (event) => {
-    const selected = event.target.value;
-    if (!state.sessionId || selected === state.mode) return;
-    try {
-      await api(`/api/sessions/${state.sessionId}/mode`, { method: "POST", body: JSON.stringify({ mode: selected }) });
-      state.mode = selected;
-    } catch (error) { event.target.value = state.mode; toast(error.message); }
-  });
+  const threadMode = $("thread-mode-select"), interactionMode = $("interaction-mode-select");
+  interactionMode.replaceChildren(...Array.from(threadMode.options, option => option.cloneNode(true)));
+  for (const select of [threadMode, interactionMode]) select.addEventListener("change", changeSessionMode);
   for (const input of [$("home-input"), $("thread-input")]) {
     input.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) { event.preventDefault(); input.closest("form").requestSubmit(); }
@@ -1646,7 +1807,7 @@ function installHandlers() {
   }
   document.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") { event.preventDefault(); newTask(); }
-    if (event.key === "Escape" && !$("interaction-overlay").classList.contains("hidden")) answerInteraction(false);
+    if (event.key === "Escape" && event.target !== interactionMode && !$("interaction-overlay").classList.contains("hidden")) answerInteraction(false);
     if (event.key === "Escape") workspacePicker.close();
   });
   $("refresh-all").addEventListener("click", () => { if (state.view === "whiteboard") void whiteboardUI.open(); else if (state.view === "cloudtv") cloudTVUI.refresh(); else if (["teams", "settings", "power-settings"].includes(state.view)) void customizationUI.open(state.view); else if (["plugins", "skills", "agents", "mcp"].includes(state.view)) void pluginUI.refresh(); else if (state.view === "library") void libraryUI.refresh(); else if (state.view === "memory") void memoryUI.refresh(); else if (state.view === "schedules") void schedulesUI.refresh(); else { refreshSessions(); refreshChanges(); void workspaceFiles.refresh(); } });

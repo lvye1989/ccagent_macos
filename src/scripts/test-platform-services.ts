@@ -6,15 +6,17 @@ import os from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 import { enterPlatformAccount } from "../platform/account.js";
-import { authorizedPrivateUploadUrl, forgetOfficialKey, getPlatformGatewayClient, officialRole, officialServicesView, PlatformServiceError, saveOfficialServices } from "../platform/gatewayClient.js";
+import { authorizedPrivateUploadUrl, forgetOfficialKey, getPlatformGatewayClient, officialRole, officialServicesView, PlatformServiceError, saveOfficialServices, platformReceiptFromHeaders, type PlatformCallReceipt } from "../platform/gatewayClient.js";
 import { servicePaths, readServiceBinding } from "../platform/serviceState.js";
 import { loadProfiles, resolveProfile } from "../services/api/providers/profile.js";
 import { streamMessage, createMessage } from "../services/api/streaming.js";
 import { QueryEngine } from "../core/queryEngine.js";
+import { createExecutionRecorder, initSessionStorage, readSessionExecutionEvents } from "../session/storage.js";
 import { analyzeImageFile } from "../services/vision/analyzeImage.js";
 import { callOpenRouterJev } from "../services/jev/openRouterJev.js";
 import { createAdapter, createFallbackAdapters } from "../tools/webSearch/adapters.js";
 import { workfriendDeliverTool } from "../tools/workfriendDeliverTool.js";
+import { saveLocalServices } from "../services/localModelServices.js";
 import { inPlatformTask } from "../platform/taskScope.js";
 import { runAccountCommand } from "../entrypoint/account.js";
 
@@ -99,6 +101,7 @@ fixture = await startAccountFixture(base, { handleService: async (req, res, user
   assert.match(requestId, /^[a-f0-9-]{36}$/); assert(taskId && taskId !== "undefined");
   modelRequests++; sent.push({ body, requestId, taskId, path: url.pathname, pins: Object.fromEntries(['x-ccagent-price-version','x-ccagent-price-fingerprint','x-ccagent-fallback-route','x-ccagent-fallback-price-version','x-ccagent-fallback-price-fingerprint'].map(name => [name, req.headers[name]])) });
   if (JSON.stringify(body).includes("INSUFFICIENT_CASE")) return reply(402, { code: "INSUFFICIENT_BALANCE", message: keys.get(user.id) });
+  if (body.input === "KEY_LIMIT_CASE") return reply(402, { code: "KEY_LIMIT_EXCEEDED", message: keys.get(user.id) });
   if (body.input === "UPSTREAM_BALANCE_CASE") return reply(502, { code: "UPSTREAM_INSUFFICIENT_BALANCE", message: keys.get(user.id) });
   if (typeof body.input === "string" && body.input.startsWith("GATEWAY_ERROR_CASE:")) return reply(400, { code: body.input.slice("GATEWAY_ERROR_CASE:".length), message: `SUPPLIER_TEXT_MUST_NOT_REACH_UI:${keys.get(user.id)}`, fields: ["SUPPLIER_FIELD_MUST_NOT_REACH_UI"] });
   let call = calls.get(requestId);
@@ -126,6 +129,9 @@ fixture = await startAccountFixture(base, { handleService: async (req, res, user
   call = { owner: user.id, body, taskId, status: JSON.stringify(body).includes("PENDING_STREAM_CASE") ? "pending" : "settled", result: resultText, contentType, id: randomUUID() }; calls.set(requestId, call);
   if (JSON.stringify(body).includes("DROP_CONNECTION_CASE")) { req.socket.destroy(); return true; }
   res.setHeader("content-type", contentType); res.setHeader("x-ccagent-call-id", call.id);
+  if (JSON.stringify(body).includes("RECEIPT_CASE")) {
+    res.setHeader("x-ccagent-request-id", requestId); res.setHeader("x-ccagent-billing-status", call.status); res.setHeader("x-ccagent-charged-micro", "13");
+  }
   if (JSON.stringify(body).includes("DROP_PARTIAL_CASE")) {
     res.write(Buffer.from(resultText).subarray(0, 31));
     setTimeout(() => req.socket.destroy(), 20); return true;
@@ -222,6 +228,22 @@ try {
     }
     assert.equal(suppliers, before, "Rejected validation requests never reach the synthetic supplier");
   });
+  await test("wallet and Key preauthorization rejections identify the correct remedy and do not reach the supplier", async () => {
+    const before = suppliers;
+    for (const [input, code, remedy] of [
+      ["INSUFFICIENT_CASE", "INSUFFICIENT_BALANCE", /钱包可用余额.*本次请求未扣费.*冻结金额/],
+      ["KEY_LIMIT_CASE", "KEY_LIMIT_EXCEEDED", /Key 的剩余额度.*本次请求未扣费.*限额/],
+    ] as const) {
+      const requestId = randomUUID(), beforeRequests = modelRequests;
+      await assert.rejects(client.call("responses", baseInput(input), { requestId }), (error: unknown) => {
+        assert(error instanceof PlatformServiceError);
+        assert.equal(error.code, code); assert.equal(error.status, 402); assert.equal(error.requestId, requestId);
+        assert.match(error.message, remedy); assert(!error.message.includes(key)); return true;
+      });
+      assert.equal(modelRequests - beforeRequests, 1);
+    }
+    assert.equal(suppliers, before);
+  });
   await test("upstream balance failure is actionable, uncharged and terminal without exposing secrets", async () => {
     const requestId = randomUUID(), before = modelRequests;
     await assert.rejects(client.call("responses", baseInput("UPSTREAM_BALANCE_CASE"), {requestId}), (error: unknown) => {
@@ -252,6 +274,27 @@ try {
     const response = await client.call("responses", input, { taskId: "pending-task" }); await assert.rejects(response.text());
     await assert.rejects(client.call("responses", input, { taskId: "pending-task" }), /原调用仍在执行/);
     assert.equal(modelRequests - before, 1);
+  });
+  await test("official receipts bind real reused request IDs and never infer settlement from complete bytes", async () => {
+    const logical = randomUUID(), receipts: PlatformCallReceipt[] = [], beforeLookups = lookups;
+    const response = await client.call("responses", baseInput("RECEIPT_CASE"), { requestId: logical, onReceipt: receipt => receipts.push(receipt) }); await response.text();
+    assert.equal(lookups, beforeLookups, "Normal calls do not add a per-step billing lookup");
+    assert.equal(receipts.at(-1)!.actualRequestId, logical); assert.equal(receipts.at(-1)!.logicalRequestId, logical);
+    assert.equal(receipts.at(-1)!.status, "settled"); assert.equal(receipts.at(-1)!.authoritative, true); assert.equal(receipts.at(-1)!.chargedMicro, "13");
+    const legacy: PlatformCallReceipt[] = [];
+    await (await client.call("responses", baseInput("legacy receipt"), { onReceipt: receipt => legacy.push(receipt) })).text();
+    assert.equal(legacy.at(-1)!.status, "unverified"); assert.equal(legacy.at(-1)!.authoritative, false); assert(legacy.at(-1)!.serverCallId);
+    const mismatch = platformReceiptFromHeaders(logical, logical, new Headers({ 'x-ccagent-call-id': randomUUID(), 'x-ccagent-request-id': randomUUID(), 'x-ccagent-billing-status': 'settled' }));
+    assert.equal(mismatch.authoritative, false);
+    const old = randomUUID(), next = randomUUID(), input = { ...baseInput("PENDING_STREAM_CASE receipt reuse"), stream: true }, taskId = 'receipt-reused-task';
+    await assert.rejects((await client.call("responses", input, { requestId: old, taskId })).text());
+    calls.get(old)!.status = 'settled';
+    const reused: PlatformCallReceipt[] = [], beforeSupplier = suppliers;
+    await (await client.call("responses", input, { requestId: next, taskId, onReceipt: receipt => reused.push(receipt) })).text();
+    assert.equal(suppliers, beforeSupplier); assert.equal(reused.at(-1)!.actualRequestId, old); assert.equal(reused.at(-1)!.logicalRequestId, next);
+    assert.equal(reused.at(-1)!.status, 'settled'); assert.equal(reused.at(-1)!.authoritative, true);
+    const reconcilePosts = modelRequests, verified = await client.reconcileReceipt(next, old);
+    assert.equal(modelRequests, reconcilePosts, 'Explicit reconciliation issues no model POST'); assert.equal(verified.serverCallId, calls.get(old)!.id);
   });
   await test("a settled partial response resumes its saved bytes once without duplicate content or billing", async () => {
     for (const stream of [false, true]) {
@@ -286,11 +329,41 @@ try {
     const failed: any[] = [], failedBefore = modelRequests;
     for await (const event of streamMessage({ model: "ccagent:official-main", messages: [{ role: "user", content: "INSUFFICIENT_CASE" }] })) failed.push(event);
     const error = failed.find(event => event.type === "error"); assert(error); assert.match(error.error.message, /余额/); assert(!error.error.message.includes(key)); assert.equal(modelRequests - failedBefore, 1);
+    const receipts: PlatformCallReceipt[] = [];
+    for await (const _event of streamMessage({ model: "ccagent:official-main", messages: [{ role: "user", content: "RECEIPT_CASE" }], onPlatformReceipt: receipt => receipts.push(receipt) })) { /* Real translator with receipt callback. */ }
+    assert.equal(receipts.at(-1)!.status, 'settled'); assert.equal(receipts.at(-1)!.serverCallId, calls.get(receipts.at(-1)!.actualRequestId)!.id);
   });
   await test("a real QueryEngine turn attaches the same task identity to its paid model call", async () => {
-    const engine = new QueryEngine({ model: "ccagent:official-main", toolContext: { cwd: workspace, sessionId: "real-engine-task" } });
+    const timestamp = new Date().toISOString();
+    await initSessionStorage({ cwd: workspace, sessionId: "real-engine-task", startedAt: timestamp, updatedAt: timestamp, model: "ccagent:official-main" });
+    const engine = new QueryEngine({ model: "ccagent:official-main", toolContext: { cwd: workspace, sessionId: "real-engine-task",
+      recordExecutionEvent: createExecutionRecorder(workspace, "real-engine-task") } });
     for await (const _event of engine.submitMessage("Reply with PLATFORM_OK")) { /* Run the shared engine. */ }
     assert.equal(sent.at(-1)!.taskId, "real-engine-task");
+    const events = await readSessionExecutionEvents(workspace, "real-engine-task");
+    const request = events.find(event => event.phase === "request_start")!;
+    assert.equal(request.requestId, sent.at(-1)!.requestId, "Durable request ID must be the real gateway idempotency key");
+    assert.equal((await client.callStatus(request.requestId!))?.status, "settled", "The same ID queries the authoritative billing ledger");
+    assert.equal(events.find(event => event.phase === "request_end")?.billingStatus, "unverified", "Local usage alone cannot certify ledger settlement");
+    for await (const _event of engine.submitMessage("INSUFFICIENT_CASE")) { /* Same engine retains its earlier successful usage. */ }
+    const updated = await readSessionExecutionEvents(workspace, "real-engine-task");
+    const failed = updated.filter(event => event.phase === "request_end").at(-1)!;
+    assert.equal(failed.status, "error");
+    assert.deepEqual(failed.requestError, { source: "gateway", code: "INSUFFICIENT_BALANCE", httpStatus: 402 });
+    assert.equal(failed.usage, undefined, "A rejected request must not inherit the previous successful request's usage");
+    assert.equal(updated.at(-1)!.status, "model_error");
+  });
+  await test("a real QueryEngine persists authoritative server evidence separately from local usage", async () => {
+    const sessionId = 'authoritative-receipt-engine', timestamp = new Date().toISOString();
+    await initSessionStorage({ cwd: workspace, sessionId, startedAt: timestamp, updatedAt: timestamp, model: 'ccagent:official-main' });
+    const engine = new QueryEngine({ model: 'ccagent:official-main', toolContext: { cwd: workspace, sessionId, recordExecutionEvent: createExecutionRecorder(workspace, sessionId) } });
+    const beforeLookups = lookups, beforePosts = modelRequests;
+    for await (const _event of engine.submitMessage('RECEIPT_CASE')) { /* Synthetic official provider. */ }
+    const events = await readSessionExecutionEvents(workspace, sessionId), request = events.find(event => event.phase === 'request_start')!, completed = events.find(event => event.phase === 'request_end')!;
+    assert.equal(lookups, beforeLookups, 'Query does not add an automatic ledger lookup'); assert.equal(modelRequests - beforePosts, 1);
+    assert.equal(completed.billingStatus, 'settled'); assert.equal(completed.platformReceipt?.authoritative, true);
+    assert.equal(completed.platformReceipt?.logicalRequestId, request.requestId); assert.equal(completed.platformReceipt?.actualRequestId, sent.at(-1)!.requestId);
+    assert.equal(completed.platformReceipt?.serverCallId, calls.get(sent.at(-1)!.requestId)!.id); assert.equal(completed.platformReceipt?.chargedMicro, '13');
   });
   await saveOfficialServices({ roles, auxiliaryEnabled: true }); client = await getPlatformGatewayClient();
   for (const name of ["OPENROUTER_API_KEY", "TAVILY_API_KEY", "BOCHA_API_KEY", "DASHSCOPE_API_KEY", "QWEN_API_KEY"]) process.env[name] = "PRIVATE_KEY_MUST_NOT_BE_USED";
@@ -311,6 +384,26 @@ try {
   await test("voice downloads its authenticated WAV file into the authorized workspace", async () => {
     const result = await workfriendDeliverTool.call({ format: "voice", content: "Synthetic voice test", output_path: "official.wav" }, { cwd: workspace, sessionId: "voice-task" });
     assert.notEqual(result.isError, true); assert((await readFile(path.join(workspace, "official.wav"))).equals(wav));
+  });
+  await test("local search coverage leaves decisions and voice on official services", async () => {
+    const envFile = path.join(process.env.CCAGENT_HOME!, ".env");
+    await writeFile(envFile, "WEB_SEARCH_ADAPTER=bocha\nBOCHA_API_KEY=local-search-fixture");
+    try {
+      const view = await saveLocalServices(workspace, { enabled: true, envFile });
+      assert.deepEqual(view.localOverrides, ["search"]);
+      assert.equal(view.services.find(service => service.id === "decision")?.source, "fallback");
+      assert.equal((await createAdapter()).name, "bocha");
+      assert.equal(await officialRole("search"), null);
+      assert.equal((await officialRole("main"))?.id, roles.main);
+      const result = await callOpenRouterJev({ state: "fixture", questions: { q: { type: "choice", instructions: "Choose", criteria: { allow: "Allowed", deny: "Denied" } } } }, { apiKey: "" });
+      assert.equal(result.answers.q?.type, "choice");
+      assert.equal(sent.at(-1)!.path, "/v1/decisions");
+      const audio = await workfriendDeliverTool.call({ format: "voice", content: "Mixed source voice test", output_path: "mixed.wav" }, { cwd: workspace, sessionId: "mixed-voice" });
+      assert.notEqual(audio.isError, true);
+      assert((await readFile(path.join(workspace, "mixed.wav"))).equals(wav));
+    } finally {
+      await saveLocalServices(workspace, { enabled: false });
+    }
   });
   await test("async task attribution survives pauses and includes auxiliary calls", async () => {
     const start = sent.length;

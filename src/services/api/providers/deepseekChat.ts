@@ -38,6 +38,12 @@ export function deepseekReasoningEndpoint(profile: DeepSeekProfileIdentity): str
 
 const record = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
+export class DeepSeekStreamError extends Error {
+  constructor(readonly code: string) {
+    super("DeepSeek 响应未完整结束，请检查原调用状态后重试。");
+  }
+}
+
 /** Preserve exact same-provider, same-endpoint thinking, including plain final
  * assistant turns. Never copy Anthropic/Gemini thinking into another supplier.
  * An old session may predate reasoning capture: an empty field expresses that
@@ -69,12 +75,12 @@ export async function* parseDeepSeekChatStream(
   let pending = "", started = false, terminal = false, readComplete = false, finishReason: string | undefined;
   let usage: { input_tokens: number; output_tokens: number } | undefined;
   const calls = new Map<number, { id: string; name: string; started: boolean; arguments: string }>();
-  function fail(code: string): never { throw Object.assign(new Error("DeepSeek 响应未完整结束，请检查原调用状态后重试。"), { code }); }
+  function fail(code: string): never { throw new DeepSeekStreamError(code); }
   const flushCalls = function* (): Generator<UniversalStreamEvent> {
     // A syntactically complete first command is still part of an unfinished
     // tool turn when later output hits the limit. Do not execute partial plans
     // or persist tool calls that cannot yet be paired with their results.
-    if (finishReason === "length" && calls.size > 0) fail("DEEPSEEK_TOOL_TURN_TRUNCATED");
+    if (finishReason === "length") return;
     if (finishReason === "tool_calls" && calls.size === 0) fail("DEEPSEEK_TOOL_CALL_MISSING");
     for (const call of calls.values()) {
       if (!call.started) fail("DEEPSEEK_TOOL_CALL_INCOMPLETE");

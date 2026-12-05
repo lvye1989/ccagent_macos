@@ -19,6 +19,7 @@
  * thinking block work for `openai-responses` too.
  */
 
+import { assembleStreamResult } from "../streamResult.js";
 import type { StreamRequestParams, StreamResult } from "../streaming.js";
 import type {
   ContentBlock,
@@ -341,7 +342,7 @@ export async function* assembleOpenAIResponses(
 
   const hasToolUse = contentBlocks.some((b) => b.type === "tool_use");
   // A token-limited function call may have incomplete JSON and must not run.
-  const stopReason = rawStopReason === "max_tokens" ? "max_tokens" : hasToolUse ? "tool_use" : normalizeStopReason(rawStopReason);
+  const stopReason = normalizeStopReason(rawStopReason, hasToolUse);
 
   yield { type: "message_done", stopReason, usage };
 
@@ -351,9 +352,5 @@ export async function* assembleOpenAIResponses(
     blockCount: contentBlocks.length,
   });
 
-  return {
-    assistantMessage: { role: "assistant", content: contentBlocks },
-    usage,
-    stopReason,
-  };
+  return assembleStreamResult(contentBlocks, usage, stopReason);
 }

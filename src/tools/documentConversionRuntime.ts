@@ -259,7 +259,7 @@ function ensureExistingPathInsideAllowedRootsSync(targetPath: string, cwd: strin
   throw new ConversionError("Path is outside the allowed roots: " + targetPath);
 }
 
-async function resolveInputFile(
+export async function resolveInputFile(
   value: string,
   cwd: string,
   allowedExtensions: readonly string[],
@@ -295,7 +295,7 @@ async function resolveInputFile(
   return canonicalPath;
 }
 
-async function resolveOutputFile(
+export async function resolveOutputFile(
   value: string,
   cwd: string,
   allowedExtensions: readonly string[],
@@ -944,7 +944,7 @@ async function validateOutput(filePath: string, kind: DocumentConversionKind): P
   return info.size;
 }
 
-async function commitOutput(
+export async function commitOutput(
   stagedPath: string,
   outputPath: string,
   overwrite: boolean,

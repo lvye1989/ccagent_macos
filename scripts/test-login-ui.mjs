@@ -25,21 +25,20 @@ async function scenario(handler, check) {
 
 let releaseConfig;
 await scenario(({ route }) => {
-  if (route.endsWith('/config')) return new Promise(resolve => { releaseConfig = () => resolve(response(200, { configured: true, origin: 'https://official.example.test' })); });
+  if (route.endsWith('/config')) return new Promise(resolve => { releaseConfig = () => resolve(response(200, { configured: true })); });
   if (route.endsWith('/status')) return response(401, { error: '未登录' });
   if (route.endsWith('/login')) return response(401, { error: '<img src=x onerror=alert(1)>邮箱或密码错误' });
   if (route.endsWith('/register')) return response(200, { message: '验证邮件已发送' });
   if (route.endsWith('/resend-verification')) return response(200, { message: '如果该邮箱已注册且尚未验证，系统将发送验证邮件，请查收。' });
   if (route.endsWith('/forgot')) return response(200, { message: '重置邮件已发送' });
-  if (route.endsWith('/setup')) return response(200, { origin: 'https://private.example.test' });
   assert.fail('Unexpected route ' + route);
 }, async ({ $, calls, boot, submit, browser }) => {
   assert.equal($('account-panel').hidden, false, 'Login is present before any configuration request finishes');
-  assert.equal($('connection-settings').open, false, 'Connection settings are collapsed by default');
-  assert.ok($('connection-settings').contains($('server')), 'Raw server address is inside advanced settings');
+  assert.equal($('connection-settings'), null);
+  assert.equal($('setup-form'), null);
+  assert.doesNotMatch(browser.document.body.textContent, /高级连接设置|账户服务地址/);
   await until(() => releaseConfig, 'Configuration read starts'); releaseConfig(); await boot;
   assert.equal($('status').textContent, '', 'Ordinary logged-out status is not shown as an error');
-  assert.equal($('server').value, 'https://official.example.test');
   assert.equal(calls.filter(call => call.options.method === 'POST').length, 0, 'Default connection is never saved by the UI');
   $('email').value = 'person@example.test'; $('password').value = 'sample-password'; submit('account-form');
   await until(() => $('status').textContent.includes('邮箱或密码错误'), 'Login failure is shown');
@@ -61,11 +60,9 @@ await scenario(({ route }) => {
   assert.equal($('password-row').hidden, true); submit('account-form');
   await until(() => $('status').textContent === '重置邮件已发送', 'Password recovery stays available');
   assert.deepEqual(calls.find(call => call.route.endsWith('/forgot')).body, { email: 'person@example.test' });
-  $('back-login').click(); $('connection-settings').open = true; $('server').value = ' https://private.example.test '; submit('setup-form');
-  await until(() => $('status').textContent.includes('连接设置已保存'), 'Explicit advanced settings save is supported');
-  assert.equal(calls.filter(call => call.route.endsWith('/setup')).length, 1);
-  assert.deepEqual(calls.find(call => call.route.endsWith('/setup')).body, { origin: 'https://private.example.test' });
-  assert.equal($('connection-settings').open, false); assert.equal($('account-panel').hidden, false);
+  $('back-login').click();
+  assert.equal($('account-panel').hidden, false);
+  assert.equal(calls.filter(call => call.route.endsWith('/setup')).length, 0);
 });
 
 let releaseResend, resendAttempts = 0, loginCode = 'email_not_verified';
@@ -106,7 +103,7 @@ await scenario(({ route }) => {
 });
 
 await scenario(({ route }) => route.endsWith('/config') ? response(200, { configured: false }) : response(503, { error: '账户服务正在维护，请稍后重试。' }), async ({ $, boot, submit }) => {
-  await boot; assert.equal($('account-panel').hidden, false); assert.equal($('connection-settings').open, false);
+  await boot; assert.equal($('account-panel').hidden, false);
   assert.match($('status').textContent, /账户服务尚未就绪/);
   $('email').value = 'person@example.test'; $('password').value = 'sample-password'; submit('account-form');
   await until(() => $('status').textContent.includes('正在维护'), 'Unavailable service reports its actual error');
@@ -130,16 +127,15 @@ await scenario(({ route }) => route.endsWith('/config') ? response(200, { config
 
 let releaseStaleConfig;
 await scenario(({ route }) => {
-  if (route.endsWith('/config')) return new Promise(resolve => { releaseStaleConfig = () => resolve(response(200, { configured: true, origin: 'https://old.example.test' })); });
-  if (route.endsWith('/setup')) return response(200, { origin: 'https://private.example.test' });
+  if (route.endsWith('/config')) return new Promise(resolve => { releaseStaleConfig = () => resolve(response(503, { error: '已过时的配置错误' })); });
+  if (route.endsWith('/forgot')) return response(200, { message: '重置邮件已发送' });
   assert.fail('Stale configuration must not start a session check');
 }, async ({ $, boot, submit }) => {
   await until(() => releaseStaleConfig, 'Delayed initial read starts');
-  $('connection-settings').open = true; $('server').value = 'https://private.example.test'; submit('setup-form');
-  await until(() => $('status').textContent.includes('连接设置已保存'), 'Explicit settings save finishes');
+  $('forgot').click(); $('email').value = 'person@example.test'; submit('account-form');
+  await until(() => $('status').textContent === '重置邮件已发送', 'Password recovery finishes');
   releaseStaleConfig(); await boot;
-  assert.equal($('server').value, 'https://private.example.test', 'Late initial configuration cannot replace an explicit saved change');
-  assert.match($('status').textContent, /连接设置已保存/);
+  assert.equal($('status').textContent, '重置邮件已发送', 'Late startup status cannot replace a completed action');
 });
 
-console.log('Offline login UI passed: immediate login, collapsed advanced settings, no implicit setup writes, login/register/recovery, explicit private service configuration, service errors, safe rendering and delayed configuration handling. No live account service was contacted.');
+console.log('Offline login UI passed: immediate login without connection settings, login/register/recovery, service errors, safe rendering and delayed startup handling. No live account service was contacted.');

@@ -9,6 +9,9 @@ import { startAccountFixture } from "./helpers/accountFixture.js";
 import { enterPlatformAccount } from "../platform/account.js";
 import { saveOfficialServices } from "../platform/gatewayClient.js";
 import { query, type AgenticLoopEvent } from "../core/agenticLoop.js";
+import { getToolsApiParams } from "../tools/index.js";
+import type { ExecutionEvent } from "../session/execution.js";
+import { setSessionThinkingConfig } from "../utils/thinking.js";
 import { DEFAULT_MAX_TOKENS, ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT } from "../services/api/client.js";
 
 const parent = await fs.realpath(os.tmpdir());
@@ -23,6 +26,7 @@ const platformKey = "ccagent_" + randomBytes(32).toString("base64url");
 const routes = [
   { id: "capped-chat", protocol: "openai-chat", maxOutputTokens: 64 },
   { id: "large-chat", protocol: "openai-chat", maxOutputTokens: 128000 },
+  { id: "deepseek-fixture", protocol: "openai-chat", maxOutputTokens: 8192 },
   { id: "capped-responses", protocol: "openai-responses", maxOutputTokens: 64 },
 ].map(item => ({ id: item.id, name: item.id, service: "chat", protocol: item.protocol,
   pricing: { currency: "CNY", definition: { rates: [{ metric: "requests", price: "1", unitQuantity: "1" }], tariff: { kind: "constant" } }, markup: "1.3", version: 1, usdCny: null, sourceUrl: "https://example.invalid/pricing" },
@@ -42,6 +46,37 @@ async function respond(request: IncomingMessage, response: ServerResponse, offic
     const content = truncated ? `PRESERVED_PARTIAL_${own.length}` : "FINISHED_AFTER_LIMIT";
     const usage = { input_tokens: 40, output_tokens: 12 };
     response.writeHead(200, { "content-type": "text/event-stream" });
+    if (scenario.startsWith("reasoning-limit")) {
+      const delta = own.length === 1 ? { reasoning_content: "Existing supplier reasoning" }
+        : own.length === 2 ? { tool_calls: [{ index: 0, type: "function", id: "list", function: { name: "Glob", arguments: '{"pattern":"*.txt"}' } }] }
+        : { content: "Done." };
+      const finish_reason = ["length", "tool_calls", "stop"][own.length - 1];
+      response.write("data: " + JSON.stringify({ choices: [{ index: 0, delta }] }) + "\n\n");
+      response.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason }], usage: { prompt_tokens: 40, completion_tokens: own.length === 1 ? 8192 : 12 } }) + "\n\ndata: [DONE]\n\n");
+      return;
+    }
+    if (scenario === "missing-termination") {
+      response.end('data: {"choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n');
+      return;
+    }
+    if (scenario === "split-write" || scenario === "long-split-write") {
+      const tool = (id: string, name: string, args: string, index = 0) => ({ index, id, type: "function", function: { name, arguments: args } });
+      const file_path = "report.txt";
+      const operations = [[tool("first", "Write", JSON.stringify({ file_path, content: "A" }))]];
+      let assembled = "A";
+      for (const letter of scenario === "long-split-write" ? "BCDE" : "B") {
+        operations.push([tool("never-execute", "Write", JSON.stringify({ file_path, content: "wrong" })), tool("cut-write", "Write", '{"file_path":"report.txt","content":"CUT_SENTINEL', 1)]);
+        operations.push([tool("append-" + letter, "Edit", JSON.stringify({ file_path, old_string: assembled, new_string: assembled + letter }))]);
+        assembled += letter;
+      }
+      operations.push([tool("verify", "Read", JSON.stringify({ file_path }))]);
+      const draft = operations[own.length - 1];
+      const delta = draft ? { tool_calls: draft } : { content: "Verified " + assembled + "." };
+      const finish_reason = draft?.[0]?.id === "never-execute" ? "length" : draft ? "tool_calls" : "stop";
+      response.write("data: " + JSON.stringify({ choices: [{ index: 0, delta }] }) + "\n\n");
+      response.end("data: " + JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason }], usage: { prompt_tokens: 40, completion_tokens: finish_reason === "length" ? 8192 : 12 } }) + "\n\ndata: [DONE]\n\n");
+      return;
+    }
     if (request.url === "/v1/responses") {
       const terminal = truncated ? { type: "response.incomplete", response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, usage } } : { type: "response.completed", response: { status: "completed", usage } };
       for (const event of [{ type: "response.output_text.delta", delta: content }, terminal]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
@@ -70,10 +105,13 @@ let passed = 0;
 async function test(name: string, action: () => Promise<void>) { await action(); passed++; console.log("PASS " + name); }
 async function run(model: string, name: string) {
   scenario = name; const before = requests.length;
+  const journal: ExecutionEvent[] = [];
   const iterator = query({ messages: [{ role: "user", content: "SCENARIO_" + scenario }], model, contextWindow: 262144,
-    toolContext: { cwd: workspace, sessionId: "token-limit-fixture-" + scenario }, maxTurns: 8, abortSignal: AbortSignal.timeout(20000) });
+    ...(name.endsWith("split-write") || name.startsWith("reasoning-limit") ? { tools: getToolsApiParams("full"), permissionMode: "full" as const } : {}),
+    toolContext: { cwd: workspace, sessionId: "token-limit-fixture-" + scenario,
+      recordExecutionEvent: async event => { journal.push(event); } }, maxTurns: 16, abortSignal: AbortSignal.timeout(40000) });
   const events: AgenticLoopEvent[] = [];
-  while (true) { const next = await iterator.next(); if (next.done) return { result: next.value, events, calls: requests.slice(before) }; events.push(next.value); }
+  while (true) { const next = await iterator.next(); if (next.done) return { result: next.value, events, journal, calls: requests.slice(before) }; events.push(next.value); }
 }
 try {
   await fixture.nativeClient.signIn(fixture.users[0]!.email, fixture.password); const { home } = await enterPlatformAccount();
@@ -83,6 +121,42 @@ try {
   } };
   await fs.writeFile(path.join(home, "settings.json"), JSON.stringify(settings));
   await saveOfficialServices({ apiKey: platformKey, roles: { main: "capped-chat" }, auxiliaryEnabled: false });
+  for (const explicit of [false, true]) {
+    await test("thinking-only overflow advances to an action while honoring explicit thinking=" + explicit, async () => {
+      if (explicit) setSessionThinkingConfig({ type: "enabled", budgetTokens: 8000 });
+      try {
+        const { result, calls } = await run("ccagent:deepseek-fixture", "reasoning-limit-" + explicit);
+        assert.equal(result.reason, "completed");
+        assert.deepEqual(calls.map(call => call.body.thinking.type), ["enabled", explicit ? "enabled" : "disabled", "enabled"]);
+        assert.match(JSON.stringify(calls[1]!.body.messages), /take the next concrete step/);
+        assert.match(JSON.stringify(calls[1]!.body.messages), /Existing supplier reasoning/);
+      } finally { setSessionThinkingConfig(undefined); }
+    });
+  }
+  await test("a DeepSeek tool batch cut off at 8192 tokens resumes from the previous successful write", async () => {
+    const { result, calls, events, journal } = await run("ccagent:deepseek-fixture", "split-write");
+    assert.equal(result.reason, "completed"); assert.equal(calls.length, 5);
+    assert.ok(calls.every(call => call.body.max_tokens === 8192));
+    assert.match(JSON.stringify(calls[2]!.body.messages), /one small, complete tool call/);
+    assert.equal(JSON.stringify(result.state.messages).includes("CUT_SENTINEL"), false);
+    assert.equal(JSON.stringify(calls.slice(2)).includes("never-execute"), false);
+    assert.deepEqual(events.flatMap(event => event.type === "tool_use_done" ? [event.id] : []), ["first", "append-B", "verify"]);
+    assert.equal(await fs.readFile(path.join(workspace, "report.txt"), "utf8"), "AB");
+    assert.equal(result.deliveredText, "Verified AB."); assert.equal(result.usage.output_tokens, 8192 + 4 * 12);
+    assert.equal(journal.find(event => event.phase === "request_end" && event.status === "output_limit")?.usage?.output_tokens, 8192);
+  });
+  await test("a stream with no supplier termination is recorded separately from an output limit", async () => {
+    const { result, calls, journal } = await run("ccagent:deepseek-fixture", "missing-termination");
+    assert.equal(result.reason, "model_error"); assert.equal(calls.length, 1);
+    assert.deepEqual(journal.find(event => event.phase === "request_end")?.requestError, { source: "provider", code: "DEEPSEEK_STREAM_INCOMPLETE" });
+  });
+  await test("a long compatible-model task can recover again after every confirmed edit", async () => {
+    const { result, calls, events } = await run("ccagent:capped-chat", "long-split-write");
+    assert.equal(result.reason, "completed"); assert.equal(calls.length, 11);
+    assert.deepEqual(events.flatMap(event => event.type === "tool_use_done" ? [event.id] : []), ["first", "append-B", "append-C", "append-D", "append-E", "verify"]);
+    assert.equal(await fs.readFile(path.join(workspace, "report.txt"), "utf8"), "ABCDE");
+    assert.equal(result.deliveredText, "Verified ABCDE."); assert.doesNotMatch(JSON.stringify(result.state.messages), /CUT_SENTINEL|never-execute/);
+  });
   for (const [id, name, cap, key] of [["capped-chat", "small-chat", 64, "max_tokens"], ["large-chat", "large-chat", 128000, "max_tokens"], ["capped-responses", "responses", 64, "max_output_tokens"]] as const) {
     await test(`official ${name} continues preserved output without an identical or smaller-cap paid restart`, async () => {
       const { result, events, calls } = await run("ccagent:" + id, name);
@@ -96,7 +170,7 @@ try {
   }
   await test("repeated official truncation retains the existing bounded continuation limit without duplicate paid attempts", async () => {
     const { result, events, calls } = await run("ccagent:capped-chat", "repeat-limit");
-    assert.equal(result.reason, "completed"); assert.equal(calls.length, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT + 1);
+    assert.equal(result.reason, "output_limit"); assert.equal(result.deliveredText, undefined); assert.equal(calls.length, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT + 1);
     assert.equal(events.filter(event => event.type === "stream_restart").length, 0);
     assert.equal(new Set(calls.map(call => JSON.stringify(call.body))).size, calls.length);
     for (let index = 1; index <= calls.length; index++) assert.match(JSON.stringify(result.state.messages), new RegExp("PRESERVED_PARTIAL_" + index));
@@ -109,10 +183,11 @@ try {
     assert.equal(events.filter(event => event.type === "stream_restart" && event.reason === "max_tokens_escalation").length, 1);
     assert.equal(JSON.stringify(result.state.messages).includes("PRESERVED_PARTIAL_1"), false);
   });
-  await test("explicit custom maxTokens behavior remains unchanged by the official-only fix", async () => {
+  await test("an explicit local cap also continues with new input, without an identical replay", async () => {
     const { result, events, calls } = await run("token-custom-fixed", "custom-fixed");
     assert.equal(result.reason, "completed"); assert.deepEqual(calls.map(call => call.body.max_tokens), [4096, 4096]);
-    assert.equal(events.filter(event => event.type === "stream_restart" && event.reason === "max_tokens_escalation").length, 1);
+    assert.equal(events.filter(event => event.type === "stream_restart" && event.reason === "max_tokens_escalation").length, 0);
+    assert.match(JSON.stringify(calls[1]!.body.messages), /Output token limit hit/);
     assert.deepEqual(supplierErrors, []);
   });
   console.log(`Platform token escalation: ${passed} checks passed; actual authenticated loop/HTTP, synthetic suppliers, no production billing.`);

@@ -4,7 +4,7 @@ import { randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdir, readFile, stat } from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
-import { accountHome, configurePlatform, getDefaultPlatformOrigin, getPlatformAccountClient, getPlatformHome, getPlatformSessionFile, OFFICIAL_ACCOUNT_ORIGIN } from "../platform/account.js";
+import { accountHome, configurePlatform, getDefaultPlatformOrigin, getPlatformAccountClient, getPlatformHome, getPlatformSessionFile, hasApplicationMaintenancePermissions, OFFICIAL_ACCOUNT_ORIGIN } from "../platform/account.js";
 import { AccountError, normalizePlatformOrigin, type AccountSession, type PlatformAccountClient, type VerifiedAccountCheck } from "../platform/accountClient.js";
 import { WEB_ASSET_MIME } from "./webAssets.js";
 import { VERSION } from "../version.js";
@@ -266,7 +266,7 @@ export async function runWebServer(args: string[]): Promise<void> {
     let defaultOrigin = OFFICIAL_ACCOUNT_ORIGIN;
     try { defaultOrigin = getDefaultPlatformOrigin(); } catch { /* An invalid override must not prevent repairing a known self-reference. */ }
     try { await configurePlatform(isLocalWebOrigin(defaultOrigin, port) ? OFFICIAL_ACCOUNT_ORIGIN : defaultOrigin); }
-    catch { console.warn("无法自动修正账户服务设置，请在登录页的高级连接设置中重新保存地址。"); }
+    catch { console.warn("无法自动修正账户服务设置，请使用 ccagent account setup --server <服务地址> 修复本机配置。"); }
   }
   const entryDir = path.dirname(path.resolve(process.argv[1]!));
   let webRoot = "";
@@ -279,7 +279,7 @@ export async function runWebServer(args: string[]): Promise<void> {
   const desktopToken = process.env.CCAGENT_DESKTOP_TOKEN;
   async function accountClient(sessionFile?: string): Promise<PlatformAccountClient> {
     const client = await getPlatformAccountClient(sessionFile);
-    if (isLocalWebOrigin(client.origin, port)) throw new AccountError("账户服务仍指向本机应用，无法自动修正。请在高级连接设置中保存官方账户服务地址，或联系管理员。", "configuration", 503);
+    if (isLocalWebOrigin(client.origin, port)) throw new AccountError("账户服务仍指向本机应用，无法自动修正。请联系管理员使用 ccagent account setup --server <服务地址> 修复本机配置。", "configuration", 503);
     return client;
   }
   async function localClient(req: IncomingMessage, fresh = false): Promise<LocalClient> {
@@ -309,6 +309,20 @@ export async function runWebServer(args: string[]): Promise<void> {
     }
     return local;
   }
+  async function loadAccountAccess(local: LocalClient) {
+    const revision = local.revision;
+    const unchanged = () => !stopping && !local.closing && !local.loggingOut && !loginBusy.has(local.id)
+      && local.revision === revision && (!locals.has(local.id) || locals.get(local.id) === local);
+    const assertCurrent = async () => {
+      if (!unchanged() || (await accountClient()).origin !== local.client.origin || !unchanged()) {
+        throw new AccountError("当前账户或服务地址已改变，请重新打开设置。", "account_changed", 401);
+      }
+    };
+    if (!unchanged()) throw new AccountError("当前登录状态已改变，请重新登录。", "account_changed", 401);
+    const access = await local.client.accountAccess();
+    await assertCurrent();
+    return { access, assertCurrent };
+  }
   const server = createServer(async (req, res) => {
     res.setHeader("x-frame-options", "DENY");
     const native = tokenEquals(req.headers["x-ccagent-desktop-token"], desktopToken);
@@ -327,15 +341,8 @@ export async function runWebServer(args: string[]): Promise<void> {
         return res.end(await readFile(path.join(webRoot, file)));
       }
       if (req.method === "GET" && route === "/api/account/config") {
-        const origin = (await accountClient()).origin;
-        return json(res, 200, { origin, configured: true });
-      }
-      if (req.method === "POST" && route === "/api/account/setup") {
-        const body = await readBody(req), selectedOrigin = normalizePlatformOrigin(text(body, "origin"));
-        if (isLocalWebOrigin(selectedOrigin, port)) throw new AccountError("这是本机应用地址，不能用作账户服务地址。请使用官方账户服务地址，或独立部署的账户服务地址。", "invalid_input", 400);
-        const origin = await configurePlatform(selectedOrigin);
-        for (const local of locals.values()) await stopLocal(local);
-        locals.clear(); setCookie(res); return json(res, 200, { origin });
+        await accountClient();
+        return json(res, 200, { configured: true });
       }
       if (route.startsWith("/api/account/")) {
         if (req.method === "POST" && ["login", "register", "forgot", "resend-verification"].includes(route.slice(13))) {
@@ -372,17 +379,27 @@ export async function runWebServer(args: string[]): Promise<void> {
           return json(res, 200, { release: value.release ?? null, currentVersion: VERSION, userId: session.user.id, origin: local.client.origin });
         }
         if (req.method === "GET" && route === "/api/account/access") {
-          const revision = local.revision;
-          const unchanged = () => !stopping && !local.closing && !local.loggingOut && !loginBusy.has(local.id)
-            && local.revision === revision && (!locals.has(local.id) || locals.get(local.id) === local);
-          if (!unchanged()) throw new AccountError("当前登录状态已改变，请重新登录。", "account_changed", 401);
-          // Register a retained browser before awaiting cloud permissions so logout/relogin can invalidate it.
-          if (native || browserId(req) === local.id) locals.set(local.id, local);
-          const access = await local.client.accountAccess();
-          if (!unchanged() || (await accountClient()).origin !== local.client.origin || !unchanged()) {
-            throw new AccountError("当前账户或服务地址已改变，请重新打开设置。", "account_changed", 401);
-          }
+          const { access } = await loadAccountAccess(local);
           return json(res, 200, access);
+        }
+        if (req.method === "POST" && route === "/api/account/setup") {
+          const body = await readBody(req);
+          const { access, assertCurrent } = await loadAccountAccess(local);
+          if (!hasApplicationMaintenancePermissions(access.permissions)) {
+            throw new AccountError("当前账户没有修改本机账户服务的权限。", "forbidden", 403);
+          }
+          if (body.expectedOrigin !== access.origin || body.expectedUserId !== access.user.id) {
+            throw new AccountError("当前账户或服务地址已改变，请重新打开设置。", "account_changed", 409);
+          }
+          const selectedOrigin = normalizePlatformOrigin(text(body, "origin").trim());
+          if (isLocalWebOrigin(selectedOrigin, port)) throw new AccountError("这是本机应用地址，不能用作账户服务地址。请使用官方账户服务地址，或独立部署的账户服务地址。", "invalid_input", 400);
+          if (selectedOrigin === access.origin) return json(res, 200, { origin: access.origin, changed: false });
+          const origin = await configurePlatform(selectedOrigin, assertCurrent);
+          const previous = [...locals.values()].filter(client => client.client.origin !== origin);
+          for (const client of previous) locals.delete(client.id);
+          await Promise.all(previous.map(stopLocal));
+          setCookie(res);
+          return json(res, 200, { origin, changed: true });
         }
         if (req.method === "POST" && route === "/api/account/bridge") {
           const revision = local.revision;
@@ -396,9 +413,12 @@ export async function runWebServer(args: string[]): Promise<void> {
           // Restore a browser's encrypted session after a server restart without requiring a worker launch.
           locals.set(local.id, local);
           const ticket = await local.client.issueAccountBridge(body.state, session.user.id);
+          const receivedAt = performance.now();
           const current = await local.client.requireSession();
           if (!unchanged() || current.user.id !== session.user.id) throw new AccountError("当前账户已改变，请重新点击入口。", "account_changed", 401);
-          return json(res, 200, { ...ticket, origin: local.client.origin, userId: session.user.id });
+          const expiresInMs = Math.floor(ticket.expiresInMs - (performance.now() - receivedAt));
+          if (expiresInMs <= 0) throw new AccountError("账户中心授权已过期，请重新点击入口。", "bridge_expired", 410);
+          return json(res, 200, { ...ticket, expiresInMs, origin: local.client.origin, userId: session.user.id });
         }
         if (req.method === "POST" && route === "/api/account/logout") {
           local.loggingOut = true;

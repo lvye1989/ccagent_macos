@@ -12,6 +12,7 @@ import { checkWebFiles } from "./webFilesChecks.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 import { accountHome } from "../platform/account.js";
 import { summarizeEvent } from "../entrypoint/webWorker.js";
+import { COMMON_APPS } from "../entrypoint/webApps.js";
 
 assert.equal(summarizeEvent({ type: "messages_updated", get messages(): never { throw new Error("Full history must not be read for live SSE"); } }), null);
 assert.deepEqual(summarizeEvent({ type: "text", text: "first chunk" }), { type: "text", text: "first chunk" });
@@ -142,7 +143,7 @@ try {
     assert.deepEqual(Buffer.from(await logo.arrayBuffer()), await fs.readFile(path.join(root, "web", asset)));
   }
   const appCatalog = await (await webFetch(`${base}/api/apps`)).json() as { apps: { id: string; installed: boolean }[] };
-  assert.equal(appCatalog.apps.length, 15);
+  assert.deepEqual(appCatalog.apps.map(app => app.id), COMMON_APPS.map(app => app.id));
   assert.ok(appCatalog.apps.every((app) => !app.installed));
   assert.equal((await webFetch(`${base}/voice.js`)).status, 200);
   assert.equal((await webFetch(`${base}/voice.css`)).status, 200);

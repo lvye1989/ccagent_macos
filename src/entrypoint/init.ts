@@ -16,6 +16,8 @@ import {
   isValidGoogleMcpRedirectUri,
 } from "../services/mcp/googleWorkspace.js";
 import { getCCAgentHome, getUserSettingsPath } from "../utils/paths.js";
+import { mergeEnv } from "../utils/mergeEnv.js";
+export { mergeEnv } from "../utils/mergeEnv.js";
 
 const DEFAULT_DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 const DEFAULT_DEEPSEEK_MODEL = "deepseek-flash";
@@ -159,28 +161,6 @@ export function parseEnv(text: string): Record<string, string> {
     result[match[1]!] = value;
   }
   return result;
-}
-
-function envValue(value: string): string {
-  return /^[A-Za-z0-9_./:@-]*$/.test(value) ? value : JSON.stringify(value);
-}
-
-/** Preserve comments and unknown keys while updating only init-owned values. */
-export function mergeEnv(text: string, updates: Record<string, string>): string {
-  const remaining = new Map(Object.entries(updates));
-  const lines = text ? text.replace(/\r\n/g, "\n").split("\n") : [];
-  const output = lines.map((line) => {
-    const match = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=/);
-    const key = match?.[1];
-    if (!key || !Object.hasOwn(updates, key)) return line;
-    const value = updates[key]!;
-    remaining.delete(key);
-    return `${key}=${envValue(value)}`;
-  });
-  while (output.length > 0 && output[output.length - 1] === "") output.pop();
-  if (output.length > 0 && remaining.size > 0) output.push("");
-  for (const [key, value] of remaining) output.push(`${key}=${envValue(value)}`);
-  return output.join("\n") + "\n";
 }
 
 export function buildUserSettings(

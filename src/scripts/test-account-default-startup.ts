@@ -85,14 +85,13 @@ async function checkStartup(label: string, options: { custom?: boolean; invalidE
     }
     assert.ok(ready, "Web health must become available: " + logs);
     assert.equal((await get("/login")).status, 200, "Login assets stay publicly accessible");
-    const configReply = await get("/api/account/config"), config = await configReply.json() as { configured?: boolean; origin?: string; error?: string; code?: string };
+    const configReply = await get("/api/account/config"), config = await configReply.json() as { error?: string; code?: string };
     if (options.denyWrite) {
-      assert.equal(configReply.status, 503); assert.equal(config.code, "configuration"); assert.match(config.error ?? "", /本机应用.*高级连接设置/);
+      assert.equal(configReply.status, 503); assert.equal(config.code, "configuration"); assert.match(config.error ?? "", /本机应用.*ccagent account setup/);
       assert.deepEqual(await readFile(configurationFile), oldConfiguration, "A failed migration cannot damage the saved configuration");
     } else {
-      assert.equal(configReply.status, 200); assert.equal(config.configured, true);
+      assert.equal(configReply.status, 200); assert.deepEqual(config, { configured: true });
       const expectedOrigin = options.custom ? selectedOrigin : OFFICIAL_ACCOUNT_ORIGIN;
-      assert.equal(config.origin, expectedOrigin);
       assert.equal((await new SecureCredentialStore<{ origin: string }>(configurationFile).read())?.origin, expectedOrigin, "Migration is persisted for the next launch");
       if (options.custom) assert.deepEqual(await readFile(configurationFile), oldConfiguration, "Valid private configuration must remain byte-for-byte unchanged");
       const sessionReply = await get("/api/account/status", { cookie: "ccagent.local_session=" + browserId });

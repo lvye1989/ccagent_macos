@@ -129,19 +129,17 @@ await check("truncated, malformed, supplier-error and invalid-tool streams fail 
   for (const input of invalid) await assert.rejects(() => collect(parseDeepSeekChatStream(wire(input))), error => error instanceof Error && !error.message.includes("SECRET_SUPPLIER_MESSAGE"));
 });
 
-await check("a length-truncated tool turn fails before completing even syntactically valid commands", async () => {
+await check("a length-truncated tool turn reports the output limit without completing syntactically valid commands", async () => {
   const events: UniversalStreamEvent[] = [];
   const stream = parseDeepSeekChatStream(wire(sse([
     chunk({ reasoning_content: reasoning }),
     chunk({ tool_calls: [{ index: 0, id: "must_not_execute", function: { name: "Echo", arguments: '{"text":"complete JSON, unfinished turn"}' } }] }),
     chunk({}, "length"), usage,
   ])));
-  await assert.rejects(async () => { for await (const event of stream) events.push(event); }, error =>
-    error instanceof Error && (error as Error & { code?: string }).code === "DEEPSEEK_TOOL_TURN_TRUNCATED",
-  );
+  for await (const event of stream) events.push(event);
   assert.equal(events.some(event => event.type === "tool_call_start"), true);
   assert.equal(events.some(event => event.type === "tool_call_end"), false);
-  assert.equal(events.some(event => event.type === "message_end"), false);
+  assert.deepEqual(events.at(-1), { type: "message_end", stop_reason: "length", usage: { input_tokens: 12, output_tokens: 7 } });
 });
 
 await check("switching to Anthropic excludes DeepSeek reasoning metadata and keeps tool pairing", () => {

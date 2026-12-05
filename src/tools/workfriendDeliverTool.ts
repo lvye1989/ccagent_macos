@@ -1,4 +1,5 @@
 import { mkdir, stat, writeFile } from "node:fs/promises";
+import { localModelRuntime } from "../services/localModelServices.js";
 import * as path from "node:path";
 import type { Tool, ToolContext, ToolResult } from "./Tool.js";
 import { ensureRealPathInsideAllowedRoots, resolveWorkspacePath } from "./pathUtils.js";
@@ -69,8 +70,9 @@ async function synthesizeVoice(
     await writeFile(outputPath, audio);
     return { bytes: audio.length, model: official.id, voice: voiceOverride || "平台默认" };
   }
-  const apiKey = process.env.DASHSCOPE_API_KEY?.trim() || process.env.QWEN_API_KEY?.trim();
-  if (!apiKey) throw new Error("DASHSCOPE_API_KEY (or QWEN_API_KEY) is not configured in ~/.ccagent/.env.");
+  const personal = localModelRuntime()?.voice;
+  const apiKey = personal ? personal.key : process.env.DASHSCOPE_API_KEY?.trim() || process.env.QWEN_API_KEY?.trim();
+  if (!apiKey) throw new Error("请在语音合成配置中填写该端点的 API Key。");
   const model = process.env.QWEN_TTS_MODEL?.trim() || "qwen-audio-3.1-tts-flash";
   const voice = voiceOverride?.trim() || process.env.QWEN_TTS_VOICE?.trim() || "longanhuan_v3.1";
   const controller = new AbortController();
@@ -78,7 +80,7 @@ async function synthesizeVoice(
   const abort = () => controller.abort();
   context.abortSignal?.addEventListener("abort", abort, { once: true });
   try {
-    const response = await fetch(resolveTtsEndpoint(), {
+    const response = await fetch(personal?.endpoint ?? resolveTtsEndpoint(), {
       method: "POST",
       headers: {
         Authorization: `Bearer ${apiKey}`,

@@ -1,7 +1,7 @@
 import * as path from "node:path";
 import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { getCCAgentHome } from "../utils/paths.js";
+import { getCCAgentHome, taskScratchScope } from "../utils/paths.js";
 
 // Extra roots beyond cwd + ~/.ccagent, from the `additionalDirectories`
 // setting. Resolved to absolute paths and installed once at startup (see
@@ -48,7 +48,12 @@ export function resolveSafePath(filePath: string, cwd: string): string {
 
 export function ensureInsideAllowedRoots(resolvedPath: string, cwd: string): void {
   const normalizedPath = path.resolve(resolvedPath);
-  for (const root of getToolAllowedRoots(cwd)) {
+  const roots = getToolAllowedRoots(cwd);
+  // The task path is canonical; CCAGENT_HOME may use a symlink or an 8.3 alias.
+  // The later real-path check still uses the account home as its trust boundary.
+  const scratch = taskScratchScope.getStore();
+  if (scratch) roots.push(scratch.root);
+  for (const root of roots) {
     const relative = path.relative(root, normalizedPath);
     if (relative === "" || relative === ".") return;
     if (!relative.startsWith("..") && !path.isAbsolute(relative)) {

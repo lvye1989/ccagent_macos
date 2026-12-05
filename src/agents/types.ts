@@ -101,7 +101,17 @@ export interface AgentRunResult {
   reason: LoopTerminationReason;
   /** Last surfaced model error when the loop stops with model_error. */
   modelError?: string;
+  /** Specific cause when output recovery or delivery verification could not finish. */
+  executionError?: string;
   /** Non-fatal warnings collected during the run (e.g. unknown tool
    * names referenced in the agent's `tools:` field). */
   warnings?: string[];
+}
+
+export function agentRunFailure(result: Pick<AgentRunResult, "reason" | "modelError" | "executionError">): string | undefined {
+  switch (result.reason) {
+    case "model_error": return result.modelError ?? "The model request failed before completion.";
+    case "output_limit": return result.executionError ?? "The model output limit was reached before the task finished.";
+    case "delivery_review_failed": return result.executionError ?? "Final PowerPoint review failed.";
+  }
 }

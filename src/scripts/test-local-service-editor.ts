@@ -1,0 +1,61 @@
+import assert from "node:assert/strict";
+import { link, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import dotenv from "dotenv";
+import { configureAccountModelEnv, readModelEnvOverrides } from "../platform/localServiceEditor.js";
+
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "ccagent-model-editor-")));
+const previousHome = process.env.CCAGENT_HOME;
+const account = path.join(root, "account"), file = path.join(account, ".env");
+const source = path.join(root, "project.env");
+const write = (values: Record<string, string | null>) => configureAccountModelEnv({ envFile: file, values });
+try {
+  await mkdir(account);
+  process.env.CCAGENT_HOME = account;
+  await writeFile(file, "# profile\nCUSTOM_SETTING=untouched\nexport QWEN_MODEL=old\n");
+  await write({ QWEN_MODEL: "vision-v1", QWEN_API_KEY: "fixture#private" });
+  await Promise.all([write({ WEB_SEARCH_ADAPTER: "bocha", bocha_API_KEY: "fixture-search" }), write({ QWEN_TTS_VOICE: "sample-voice" })]);
+  const saved = await readFile(file, "utf8");
+  assert.match(saved, /# profile/);
+  assert.deepEqual(dotenv.parse(saved), { CUSTOM_SETTING: "untouched", QWEN_MODEL: "vision-v1", QWEN_API_KEY: "fixture#private", WEB_SEARCH_ADAPTER: "bocha", bocha_API_KEY: "fixture-search", QWEN_TTS_VOICE: "sample-voice" });
+  await assert.rejects(write({ QWEN_BASE_URL: "https://another.invalid/v1" }), /QWEN_API_KEY/);
+  await assert.rejects(write({ JEV_MODEL: "unsupported-model" }), /Jev/);
+  await assert.rejects(write({ QWEN_BASE_URL: "https://service.invalid/v1?key=credential" }), /地址/);
+  await assert.rejects(write({ NODE_OPTIONS: "--inspect" }), /未开放/);
+  await assert.rejects(write({ CCAGENT_MAIN_MAX_TOKENS: "2000", CCAGENT_MAIN_CONTEXT_WINDOW: "1000" }), /上下文窗口/);
+  assert.equal(await readFile(file, "utf8"), saved, "Invalid changes preserve every prior field");
+  await write({ QWEN_MODEL: "new", QWEN_API_KEY: "", CCAGENT_MAIN_MAX_TOKENS: "4096", CCAGENT_MAIN_CONTEXT_WINDOW: "32000" });
+  assert.equal(dotenv.parse(await readFile(file)).QWEN_API_KEY, "fixture#private", "Blank password preserves the current key");
+  await write({ QWEN_API_KEY: null });
+  assert.equal(dotenv.parse(await readFile(file)).QWEN_API_KEY, "");
+
+  const sourceText = "DEEPSEEK_API_KEY=fixture-original\nTAVILY_API_KEY=fixture-old-search\n";
+  await writeFile(source, sourceText);
+  const configure = (values: Record<string, string | null>) => configureAccountModelEnv({ envFile: source, baseValues: dotenv.parse(sourceText), values });
+  await assert.rejects(configureAccountModelEnv({ envFile: source, values: { JEV_MODEL: "~typesafe/jev-latest" } }), /允许/);
+  await Promise.all([configure({ TAVILY_API_KEY: null }), configure({ JEV_MODEL: "~typesafe/jev-latest" })]);
+  const overrides = await readModelEnvOverrides(source);
+  assert.deepEqual(overrides, { TAVILY_API_KEY: "", JEV_MODEL: "~typesafe/jev-latest" });
+  assert.equal(await readFile(source, "utf8"), sourceText, "The original source is never overwritten");
+  assert.deepEqual(await readModelEnvOverrides(path.join(root, "another.env")), {}, "Supplemental fields are isolated by source");
+  await configureAccountModelEnv({ envFile: source, baseValues: { DEEPSEEK_BASE_URL: "https://current.invalid/v1" }, values: { DEEPSEEK_API_KEY: "fixture-account-key" } });
+  const guarded = await readModelEnvOverrides(source);
+  assert.equal(guarded.DEEPSEEK_BASE_URL, "https://current.invalid/v1", "The project cannot redirect an account-only credential by changing its base URL");
+  const initiallyKeyless = path.join(root, "custom.env");
+  await configureAccountModelEnv({ envFile: initiallyKeyless, baseValues: {}, values: { OPENAI_BASE_URL: "https://owned.invalid/v1" } });
+  const guardedExternalKey = await readModelEnvOverrides(initiallyKeyless, { OPENAI_API_KEY: "new-upstream-secret" });
+  assert.equal(guardedExternalKey.OPENAI_API_KEY, "", "A future project key does not inherit a previously overridden endpoint");
+  const otherAccount = path.join(root, "another-account");
+  await mkdir(otherAccount); process.env.CCAGENT_HOME = otherAccount;
+  assert.deepEqual(await readModelEnvOverrides(source), {}, "Other accounts do not inherit overrides");
+  process.env.CCAGENT_HOME = account;
+  await rm(file);
+  await link(source, file);
+  await assert.rejects(write({ QWEN_MODEL: "test" }), /普通文件/);
+  assert.equal(await readFile(source, "utf8"), sourceText);
+  console.log("Local service editor passed: role fields, validation, atomic merge, credential handling and isolated source overrides.");
+} finally {
+  if (previousHome === undefined) delete process.env.CCAGENT_HOME; else process.env.CCAGENT_HOME = previousHome;
+  await rm(root, { recursive: true, force: true });
+}

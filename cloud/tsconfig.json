@@ -28,6 +28,12 @@
       ],
       "zod": [
         "./node_modules/zod"
+      ],
+      "dotenv": [
+        "./node_modules/dotenv"
+      ],
+      "proper-lockfile": [
+        "./node_modules/proper-lockfile"
       ]
     },
     "ignoreDeprecations": "6.0",

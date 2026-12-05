@@ -24,9 +24,10 @@
  * the user is iterating on a plan they haven't approved.
  */
 
+import { withTaskScratchLease } from "../utils/toolTemp.js";
 import { findAgent, getEnabledAgents } from "../agents/registry.js";
 import { isAgentEnabled, agentClosedMessage } from "../agents/preferences.js";
-import type { AgentIsolation, AgentRunResult } from "../agents/types.js";
+import { agentRunFailure, type AgentIsolation, type AgentRunResult } from "../agents/types.js";
 import type { Tool, ToolContext, ToolResult } from "./Tool.js";
 import { DEFAULT_MODEL } from "../services/api/client.js";
 import type {
@@ -153,14 +154,14 @@ export function formatAgentRunToolResult(args: {
   result: AgentRunResult;
 }): ToolResult & { content: string } {
   const { agentType, description, result } = args;
-  const modelFailed = result.reason === "model_error";
+  const failure = agentRunFailure(result);
   const headerLines = [
-    `Sub-agent '${agentType}' ${modelFailed ? "failed" : "completed"}.`,
+    `Sub-agent '${agentType}' ${failure ? "failed" : "completed"}.`,
     description ? `task: ${description}` : "",
     `turns: ${result.turnCount} | tools used: ${result.totalToolUseCount} | duration: ${result.totalDurationMs}ms`,
     `tokens: ${result.totalTokens} (input ${result.inputTokens}, output ${result.outputTokens})`,
     result.reason !== "completed" ? `stop reason: ${result.reason}` : "",
-    modelFailed ? `model error: ${result.modelError ?? "The model request failed before completion."}` : "",
+    failure ? `${result.reason === "model_error" ? "model error" : "error"}: ${failure}` : "",
     result.warnings && result.warnings.length > 0
       ? `warnings:\n${result.warnings.map((w) => `  - ${w}`).join("\n")}`
       : "",
@@ -174,7 +175,7 @@ export function formatAgentRunToolResult(args: {
       result.finalText,
       "</sub_agent_result>",
     ].join("\n"),
-    ...(modelFailed ? { isError: true } : {}),
+    ...(failure ? { isError: true } : {}),
   };
 }
 
@@ -512,7 +513,7 @@ export const agentTool: Tool = {
       const runAsyncLifecycle = await loadRunAsyncAgentLifecycle();
       // fire-and-forget — never awaited; rejections are swallowed by
       // the lifecycle's own try/catch.
-      void runAsyncLifecycle({
+      void withTaskScratchLease(() => runAsyncLifecycle({
         entry,
         agentDefinition: def,
         prompt,
@@ -526,7 +527,7 @@ export const agentTool: Tool = {
         ...(onPermissionRequest ? { onPermissionRequest } : {}),
         ...(worktreeInfo ? { worktreeInfo } : {}),
         ...(teammateIdentity ? { teammateIdentity } : {}),
-      });
+      }));
 
       // Tool-result text the model sees after launching a background
       // sub-agent. Wording is taken almost verbatim from source's

@@ -9,7 +9,7 @@ export interface AccountSession { user: AccountUser; expiresAt: string }
 export interface StoredAccountSession extends AccountSession { origin: string; cookie: string }
 /** Native parent-to-worker assertion; never contains the cloud cookie or model credentials. */
 export interface VerifiedAccountCheck { origin: string; sessionFile: string; revision: string; checkedAt: number; session: AccountSession }
-export interface AccountBridgeTicket { ticket: string; expiresAt: string }
+export interface AccountBridgeTicket { ticket: string; expiresAt: string; expiresInMs: number }
 export interface AccountAccess { origin: string; user: AccountUser; permissions: string[] }
 /** Native-only capability. Its captured session and newly issued secret never enter browser responses. */
 export interface ApplicationKeySession {
@@ -243,19 +243,29 @@ export class PlatformAccountClient {
       || !Number.isFinite(Date.parse(stored.expiresAt)) || Date.parse(stored.expiresAt) <= Date.now()) {
       throw new AccountError("当前账户已改变，请重新登录。", "account_changed", 401);
     }
-    const value = checked(await requestJson(this.origin, "/api/account/bridge/issue", { state }, stored.cookie));
+    const requestedAt = performance.now();
+    const response = await requestJson(this.origin, "/api/account/bridge/issue", { state }, stored.cookie);
+    const value = checked(response);
     const reply = value as Partial<AccountBridgeTicket> | null;
     const expires = typeof reply?.expiresAt === "string" ? Date.parse(reply.expiresAt) : NaN;
+    const cloudTime = Date.parse(response.headers.date ?? "");
+    const hasCloudTime = Number.isFinite(cloudTime);
+    const lifetime = expires - (hasCloudTime ? cloudTime : Date.now());
     if (typeof reply?.ticket !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(reply.ticket)
-      || !Number.isFinite(expires) || expires <= Date.now() || expires > Date.now() + 120_000) {
+      || !Number.isFinite(lifetime) || lifetime <= 0 || lifetime > 120_000) {
       throw new AccountError("账户中心授权响应无效，请重新点击入口。", "invalid_response", 502);
     }
+    // The cloud Date header has second precision. Allow for rounding and
+    // transit time without comparing a cloud timestamp to the local clock.
+    const deadline = (hasCloudTime ? requestedAt - 1000 : performance.now()) + lifetime;
     // Logout or account switching while the exchange is in flight must discard the ticket.
     const current = await this.store.read();
     if (current?.origin !== stored.origin || current.user.id !== expectedUserId || current.cookie !== stored.cookie) {
       throw new AccountError("当前账户已改变，请重新点击入口。", "account_changed", 401);
     }
-    return { ticket: reply.ticket, expiresAt: reply.expiresAt! };
+    const expiresInMs = Math.floor(deadline - performance.now());
+    if (expiresInMs <= 0) throw new AccountError("账户中心授权已过期，请重新点击入口。", "bridge_expired", 410);
+    return { ticket: reply.ticket, expiresAt: reply.expiresAt!, expiresInMs };
   }
 
   /** Server-side only: a platform Key is always accompanied by this verified email session. */

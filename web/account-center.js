@@ -52,10 +52,10 @@ export function openAccountCenter({ origin, target = '/account' } = {}) {
         let value; try { value = await response.json(); } catch { throw new Error(); }
         if (settled) return;
         if (!response.ok) { finish(responseError(response.status, value?.code)); return; }
-        const expiry = typeof value?.expiresAt === 'string' && value.expiresAt.length <= 128 ? Date.parse(value.expiresAt) : NaN;
         if (typeof value?.ticket !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value.ticket) || typeof value.userId !== 'string' || !value.userId || value.userId.length > 200 || (value.origin !== undefined && value.origin !== origin)) throw new Error();
-        const now = Date.now();
-        if (!Number.isFinite(expiry) || expiry <= now || expiry > now + 120000) { finish(new Error('账户连接已过期或无效，请重新点击打开。')); return; }
+        const lifetime = value.expiresInMs === undefined && typeof value.expiresAt === 'string' && value.expiresAt.length <= 128
+          ? Date.parse(value.expiresAt) - Date.now() : value.expiresInMs;
+        if (!Number.isSafeInteger(lifetime) || lifetime <= 0 || lifetime > 120000) { finish(new Error('账户连接已过期或无效，请重新点击打开。')); return; }
         if (popup.closed) { finish(new Error('账户窗口已关闭，请重新点击打开。')); return; }
         phase = 'sent';
         popup.postMessage({ type: 'ccagent:account-bridge-ticket', channel, state, ticket: value.ticket }, origin);

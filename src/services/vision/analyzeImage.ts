@@ -14,6 +14,7 @@ import {
 import { qwenOmniEnvironmentProfile } from "../api/providers/modelConfig.js";
 import { readImageAsBlock } from "../../tools/imageUtils.js";
 import { modelSupportsImages } from "./capabilities.js";
+import { localModelRuntime } from "../localModelServices.js";
 
 function envVisionProfile(): ModelProfile | null {
   return qwenOmniEnvironmentProfile("qwen-vision");
@@ -25,6 +26,8 @@ export async function resolveVisionProfile(
   roleNames: readonly string[] = ["image", "multimodal", "vision", "computerUse", "computer_use"],
   signal?: AbortSignal,
 ): Promise<ModelProfile | null> {
+  const local = localModelRuntime();
+  if (local?.vision) return local.vision;
   const { profiles, defaultModel } = await loadProfiles(cwd);
   const active = typeof activeModel === "object" ? activeModel
     : typeof activeModel === "string" ? await resolveProfile(activeModel, cwd)
@@ -37,6 +40,7 @@ export async function resolveVisionProfile(
     return profiles["ccagent:" + official.id] ?? null;
   }
   if (officialOnly) throw new Error("官方读图辅助服务未启用或未配置；不会改用个人供应商 Key。");
+  if (local) return null;
   const fromEnv = envVisionProfile();
   if (fromEnv) return fromEnv;
   const roles = await loadModelRoles(cwd);

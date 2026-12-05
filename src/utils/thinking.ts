@@ -256,6 +256,12 @@ export function getSessionThinkingConfig(): ThinkingConfig | undefined {
   return sessionThinkingConfig;
 }
 
+/** Only an implicit default may be adjusted for a single output-limit recovery. */
+export function canAdaptThinkingAfterLimit(): boolean {
+  return sessionThinkingConfig === undefined && sessionAlwaysThinkingEnabled === undefined &&
+    sessionEffortLevel === undefined && process.env.MAX_THINKING_TOKENS === undefined;
+}
+
 /**
  * Build the initial ThinkingConfig for a request.
  *

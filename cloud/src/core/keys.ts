@@ -17,6 +17,13 @@ export async function createKey(userId: string, name: string, limit?: string | n
   const [key] = await database().db.insert(apiKeys).values({ id: randomUUID(), userId, name, prefix: value.slice(0, 16), hash: hashKey(value), limit: limit ? moneyValue(limit, true) : null }).returning(safeColumns);
   return { key, secret: value };
 }
+export async function renameKey(userId: string, keyId: string, name: string) {
+  const [key] = await database().db.update(apiKeys).set({ name })
+    .where(and(eq(apiKeys.id, keyId), eq(apiKeys.userId, userId)))
+    .returning({ id: apiKeys.id, name: apiKeys.name });
+  if (!key) throw new HttpError(404, 'KEY_NOT_FOUND', 'API Key 不存在。');
+  return key;
+}
 export async function revokeKey(userId: string, keyId: string): Promise<void> {
   const result = await database().db.update(apiKeys).set({ enabled: false, revokedAt: new Date() }).where(and(eq(apiKeys.id, keyId), eq(apiKeys.userId, userId))).returning({ id: apiKeys.id });
   if (!result.length) throw new HttpError(404, 'KEY_NOT_FOUND', 'API Key 不存在。');

@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { requirePlatformScope } from "../platform/account.js";
 import { inPlatformTask } from "../platform/taskScope.js";
+import { createTaskScratch, inTaskScratch, type TaskScratch } from "../utils/toolTemp.js";
+import { closePresentationReviews, idlePresentationReviews } from "../services/powerpoint/review.js";
+import { mentionsPresentation, presentationTools } from "../context/powerpoint.js";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import {
   query,
@@ -19,6 +22,9 @@ import { appendRuntimeContext } from "../context/runtimeContext.js";
 import { ToolDiscovery } from "../tools/toolDiscovery.js";
 import { chooseModel, saveDefaultModel } from "./queryEngine/commands/model.js";
 import { formatMainModelIdentity } from "../context/modelIdentity.js";
+import { type TurnTimings, withTurnTimings, currentTurnTimings, snapshotTurnTimings } from "./turnTimings.js";
+import { reconcileSessionBilling } from "./queryEngine/commands/billing.js";
+import { recordExecution } from "../session/execution.js";
 import { compactMessages } from "../context/compaction.js";
 import { autoCompactIfNeeded, calculateTokenWarningState, createAutoCompactState, resetAutoCompactFailures } from "../context/autoCompact.js";
 import { getContextWindowForModel, tokenCountWithEstimation } from "../utils/tokens.js";
@@ -27,10 +33,11 @@ import { fileHistoryMakeSnapshot } from "../session/fileHistory.js";
 import { getToolsApiParams } from "../tools/index.js";
 import { buildUserMessageContent } from "./attachImages.js";
 import { prepareOfficialImageReferences } from "../services/vision/officialImageReferences.js";
+import { effectiveModelHandle, envMain } from "../services/localModelServices.js";
 import { readServiceConfiguration } from "../platform/serviceState.js";
 import { toolToApiParam, type ToolContext } from "../tools/Tool.js";
 import type { Usage } from "../types/message.js";
-import { resolveModelRole, resolveProfile, type ModelProfile } from "../services/api/providers/profile.js";
+import { resolveProfile, type ModelProfile } from "../services/api/providers/profile.js";
 import { getPlanFilePath, planExists as checkPlanExists } from "../context/plans.js";
 import { getPlanModeAttachment, getPlanModeExitAttachment } from "../context/planAttachments.js";
 import { getTaskMode, setTaskMode } from "../state/taskModeStore.js";
@@ -48,7 +55,7 @@ import {
 import type { Skill } from "../types/types.js";
 import { findUserCommand } from "../commands/userCommands/registry.js";
 import { substituteArguments } from "../commands/userCommands/argumentSubstitution.js";
-import { isBuiltinCommandName } from "../commands/builtinCommandNames.js";
+import { isBuiltinCommandName, isTimedTurn } from "../commands/builtinCommandNames.js";
 import { tryExpandBuiltinPromptCommand } from "../commands/builtinPromptCommands.js";
 import { type SettingSource } from "../config/sources.js";
 import type { UserCommand } from "../commands/userCommands/types.js";
@@ -153,6 +160,13 @@ import type { PluginInstallPreview } from "../plugins/install.js";
 import { buildPluginView } from "./queryEngine/commands/pluginView.js";
 
 export class QueryEngine {
+  private retainedWork?: { scratch: TaskScratch; exports: Set<string> };
+  private timings?: TurnTimings;
+
+  getTurnTimings(): TurnTimings | undefined {
+    return snapshotTurnTimings(this.timings);
+  }
+
   private messages: MessageParam[];
   private totalUsage: Usage;
   private defaultModel: string;
@@ -218,13 +232,14 @@ export class QueryEngine {
   }
 
   /** Tool definitions visible to the current conversation. */
-  getModelTools() {
+  getModelTools(presentationTask = mentionsPresentation(this.messages)) {
     // Scoped tools can depend on an owner that is assigned after construction.
     if (!this.toolDiscoveryRestored) {
       this.toolDiscovery.restore(this.messages);
       this.toolDiscoveryRestored = true;
     }
-    return this.toolDiscovery.getVisibleTools();
+    const relevant = this.toolContext.scopedTools !== undefined || presentationTask;
+    return presentationTools(this.toolDiscovery.getVisibleTools(undefined, relevant), relevant);
   }
 
   getPermissionMode(): PermissionMode {
@@ -347,8 +362,11 @@ export class QueryEngine {
     this.toolContext.sessionInstructions = instructions;
   }
 
-  submitMessage(input: string): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
-    return inPlatformTask(this.toolContext.sessionId, this.submitMessageInTask(input));
+  submitMessage(input: string, queueMs = 0): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
+    const run = inPlatformTask(this.toolContext.sessionId, this.submitMessageInTask(input));
+    if (!isTimedTurn(input)) return run;
+    this.timings = { queueMs, modelMs: 0, toolsMs: 0, summaryMs: 0 };
+    return withTurnTimings(this.timings, run);
   }
 
   private async *submitMessageInTask(
@@ -586,6 +604,66 @@ export class QueryEngine {
     rawDirectUserText?: string,
   ): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason }> {
     if (this.toolContext.abortSignal?.aborted) return { handled: true, reason: "aborted" };
+    // Stop must cover the whole turn, including pre-model hooks and backups.
+    const abortController = new AbortController();
+    this.abortController = abortController;
+    const abortSignal = this.toolContext.abortSignal
+      ? AbortSignal.any([abortController.signal, this.toolContext.abortSignal])
+      : abortController.signal;
+    let work = this.retainedWork;
+    this.retainedWork = undefined;
+    try {
+      if (!work) {
+        try {
+          work = { scratch: await createTaskScratch(this.toolContext.cwd), exports: new Set<string>() };
+        } catch {
+          abortSignal.throwIfAborted();
+          yield { type: "notice", tone: "info", title: "过程文件清理不可用", body: "未能创建任务专用临时目录，本轮将继续执行。" };
+          const { handled, reason } = yield* this.runModelTurn(trimmed, rawDirectUserText, abortSignal, new Set());
+          return { handled, reason };
+        }
+      }
+      abortSignal.throwIfAborted();
+      const { deliveredText, ...outcome } = yield* inTaskScratch(work.scratch,
+        this.runModelTurn(trimmed, rawDirectUserText, abortSignal, work.exports));
+      if (outcome.reason === "completed" && deliveredText !== undefined && (deliveredText.length > 0 || work.exports.size > 0) &&
+          !abortSignal.aborted && !work.scratch.inUse &&
+          !pendingNotificationCount(notificationScopeForContext(this.toolContext))) {
+        const scratch = work.scratch;
+        await closePresentationReviews(scratch.root);
+        const status = await scratch.cleanup(deliveredText, [...work.exports]).catch(() => "retained" as const);
+        if (status !== "awaiting_delivery") work = undefined;
+        if (status === "retained") {
+          yield { type: "notice", tone: "info", title: "过程文件已保留", body: `未能安全清理任务临时目录：${scratch.root}` };
+        }
+      }
+      return outcome;
+    } catch (error) {
+      if (abortSignal.aborted) return { handled: true, reason: "aborted" };
+      yield { type: "error", error: error instanceof Error ? error : new Error(String(error)) };
+      return { handled: true, reason: "model_error" };
+    } finally {
+      // Interrupted work (including work waiting on a background agent) can reuse its files on the next submission.
+      if (work) {
+        const releaseReviews = work.scratch.inUse ? idlePresentationReviews : closePresentationReviews;
+        await releaseReviews(work.scratch.root).catch(() => {});
+      }
+      if (work) this.retainedWork ??= work;
+      if (this.abortController === abortController) this.abortController = null;
+      this.turnModelOverride = null;
+    }
+  }
+
+  private async *runModelTurn(
+    trimmed: string, rawDirectUserText: string | undefined, abortSignal: AbortSignal, exportedFiles: Set<string>,
+  ): AsyncGenerator<QueryEngineEvent, { handled: boolean; reason?: LoopTerminationReason; deliveredText?: string }> {
+    const turnExecutionContext: ToolContext = { ...this.toolContext, executionScope: this.toolContext.executionScope ?? {
+      turnId: randomUUID(), step: 0, agentSessionId: this.toolContext.sessionId,
+    } };
+    const turnPreparingAt = Date.now();
+    let loopStarted = false;
+    try {
+    await recordExecution(turnExecutionContext, { phase: "turn_preparing", model: this.getActiveModel() });
 
     // ─── Stage 26: open the file-history snapshot for this turn ─────
     // Fire at turn start (before any edit) so the snapshot bound to this
@@ -607,7 +685,9 @@ export class QueryEngine {
       const startOutcome = await runSessionStartHooks({
         source: this.messages.length === 0 ? "startup" : "resume",
         cwd: this.toolContext.cwd,
+        signal: abortSignal,
       });
+      abortSignal.throwIfAborted();
       const startCtx = startOutcome.additionalContext;
       if (startCtx) {
         const startMessage: MessageParam = {
@@ -639,7 +719,9 @@ export class QueryEngine {
       const userOutcome = await runUserPromptSubmitHooks({
         prompt: trimmed,
         cwd: this.toolContext.cwd,
+        signal: abortSignal,
       });
+      abortSignal.throwIfAborted();
       if (userOutcome.blockingError) {
         yield {
           type: "command",
@@ -661,17 +743,12 @@ export class QueryEngine {
     }
 
     if (this.toolContext.abortSignal?.aborted) return { handled: true, reason: "aborted" };
-    const abortController = new AbortController();
-    this.abortController = abortController;
-    const abortSignal = this.toolContext.abortSignal
-      ? AbortSignal.any([abortController.signal, this.toolContext.abortSignal])
-      : abortController.signal;
-    try {
+    abortSignal.throwIfAborted();
       const prepareImages = async (messages: MessageParam[], historical = false) => {
         const prepared = await prepareOfficialImageReferences(messages, this.getActiveModel(), this.toolContext.cwd, abortSignal, undefined, !historical);
         if (prepared.imageCount && !historical) {
           const tools = this.getActiveTools();
-          if (!tools.some(tool => tool.name === "ReadImage")) throw new Error("当前工具范围未开放 ReadImage，无法使用官方读图辅助服务。");
+          if (!tools.some(tool => tool.name === "ReadImage")) throw new Error("当前工具范围未开放 ReadImage，无法使用已选择的读图服务。");
         }
         return prepared.messages;
       };
@@ -684,11 +761,13 @@ export class QueryEngine {
         yield { type: "messages_updated", messages: [...this.messages] };
       }
       const environmentContext = await getRuntimeEnvironmentContext(this.toolContext.cwd);
+      const presentationTask = mentionsPresentation(promptToSubmit) || mentionsPresentation(this.messages);
       const previewSystemParts = await buildSystemPrompt({
         environmentContext,
         runtimeStateInMessages: true,
         cwd: this.toolContext.cwd,
         userQuery: promptToSubmit,
+        presentationTask,
         temporaryChat: this.toolContext.temporaryChat,
         additionalInstructions: this.toolContext.sessionInstructions,
         agentTeamsAllowed: this.toolContext.agentTeamsAllowed,
@@ -696,7 +775,7 @@ export class QueryEngine {
       });
       const previewSystemPrompt = renderSystemPrompt(previewSystemParts);
       const activeContextWindow = await this.getActiveContextWindow();
-      const previewTools = this.getModelTools();
+      const previewTools = this.getModelTools(presentationTask);
       let initialCompactionFailed = false;
       let pendingAutoCompaction: Extract<QueryEngineEvent, { type: "compacted" }> | undefined;
       if (this.toolContext.abortSignal?.aborted) return { handled: true, reason: "aborted" };
@@ -771,7 +850,8 @@ export class QueryEngine {
       }
 
       // Inject plan mode attachments as user messages (before user input)
-      if (this.currentPermissionMode === "plan") {
+      let messagesInPlanMode = this.currentPermissionMode === "plan";
+      if (messagesInPlanMode) {
         const planAttachment = getPlanModeAttachment(this.messages, getPlanFilePath());
         if (planAttachment) {
           this.messages = [...this.messages, planAttachment];
@@ -861,8 +941,13 @@ export class QueryEngine {
       const conversationMainModel = officialRoute?.upstreamModel || activeProfile?.officialUpstreamModel || activeProfile?.model;
       const systemParts = [...previewSystemParts, formatMainModelIdentity(conversationMainModel)];
       const systemPrompt = renderSystemPrompt(systemParts);
+      const deliverFile = turnExecutionContext.onModelExport;
       const enrichedToolContext: ToolContext = {
-        ...this.toolContext,
+        ...turnExecutionContext,
+        ...(deliverFile && { onModelExport: async (filePath, projectDirectory) => {
+          await deliverFile(filePath, projectDirectory);
+          exportedFiles.add(filePath);
+        } }),
         abortSignal,
         officialVisionOnly: officialRoute?.limits.maxImages === 0,
         conversationMainModel,
@@ -887,6 +972,7 @@ export class QueryEngine {
         yield pendingAutoCompaction;
       }
 
+      loopStarted = true;
       const loop = query({
         messages: [...this.messages],
         initialCallUsage: this.usageEstimate().usage,
@@ -894,7 +980,18 @@ export class QueryEngine {
         initialSystemPromptTokens: this.lastCallSystemPromptTokens,
         initialToolDefinitionTokens: this.lastCallToolDefinitionTokens,
         initialCompactionFailed,
-        prepareMessages: prepareImages,
+        prepareMessages: async (messages) => {
+          const prepared = await prepareImages(messages);
+          const inPlan = this.currentPermissionMode === "plan";
+          if (inPlan === messagesInPlanMode) return prepared;
+          const attachment = inPlan
+            ? getPlanModeAttachment(prepared, getPlanFilePath(), true)
+            : getPlanModeExitAttachment(getPlanFilePath(), await checkPlanExists());
+          if (inPlan !== (this.currentPermissionMode === "plan")) return prepared;
+          messagesInPlanMode = inPlan;
+          if (!inPlan) this.needsPlanModeExitAttachment = false;
+          return attachment ? [...prepared, attachment] : prepared;
+        },
         ...(rawDirectUserText ? { directUserTurnText: rawDirectUserText } : {}),
         systemPrompt,
         runtimeContext: environmentContext,
@@ -935,7 +1032,7 @@ export class QueryEngine {
             turnUsage: { ...value.usage },
             lastCallUsage: { ...this.lastCallUsage },
           };
-          return { handled: true, reason: value.reason };
+          return { handled: true, reason: value.reason, deliveredText: value.deliveredText };
         }
 
         if (value.type === "context_compacted") {
@@ -966,15 +1063,9 @@ export class QueryEngine {
             break;
         }
       }
-    } catch (error) {
-      if (abortSignal.aborted) return { handled: true, reason: "aborted" };
-      yield { type: "error", error: error instanceof Error ? error : new Error(String(error)) };
-      return { handled: true, reason: "model_error" };
     } finally {
-      this.abortController = null;
-      // Stage 23: drop any per-turn model override so the next prompt
-      // reverts to the session/default model.
-      this.turnModelOverride = null;
+      if (!loopStarted) await recordExecution(turnExecutionContext, { phase: "turn_end",
+        status: abortSignal.aborted ? "aborted" : "stopped_before_request", durationMs: Date.now() - turnPreparingAt, timings: currentTurnTimings() });
     }
   }
 
@@ -1015,7 +1106,7 @@ export class QueryEngine {
   }
 
   private getActiveModel(): string {
-    return this.turnModelOverride ?? this.sessionModelOverride ?? this.defaultModel;
+    return effectiveModelHandle(this.turnModelOverride ?? this.sessionModelOverride ?? this.defaultModel);
   }
 
   private getModelSource(): "default" | "session" {
@@ -1041,6 +1132,7 @@ export class QueryEngine {
       getPrePlanMode: () => this.prePlanMode,
       getModelTools: () => this.getModelTools(),
       applyRestoredSession: (messages, totalUsage) => {
+        this.retainedWork = undefined;
         this.messages = [...messages];
         this.toolDiscovery.reset(this.messages);
         this.totalUsage = { ...totalUsage };
@@ -1064,7 +1156,7 @@ export class QueryEngine {
         yield {
           type: "command",
           kind: "info",
-          message: "Commands: /help /clear /config [list|get|set] /cost /model [name|list|default] /mode [default|plan|auto|full] /think [on|off|<budget>] /effort [low|medium|high|max] /tasks [task|todo|reset] /mcp [list|open <name>|close <name>|auth <name>|tools <name>|reconnect <name>] /powersetting [list|qq|163 <read|write|delete|search|send> on|off] /plugin [install|enable|disable|marketplace|reload ...] /reload-plugins /skills [reload] /agents [list|open <name>|close <name>] /hooks /output-style [name] /history /compact /rewind [n] /status /context /doctor /copy [n] /export [file] /resume [n|id] /diff [n] /init /workfriend /agent-team [open|close] /agent-skill [open|close|status] /permissions [allow|deny|remove <rule>] /memory [edit <n>] /<skill-or-command> [args] /exit /quit /bye",
+          message: "Commands: /help /clear /config [list|get|set] /cost /billing [request-id] /model [name|list|default] /mode [default|plan|auto|full] /think [on|off|<budget>] /effort [low|medium|high|max] /tasks [task|todo|reset] /mcp [list|open <name>|close <name>|auth <name>|tools <name>|reconnect <name>] /powersetting [list|qq|163 <read|write|delete|search|send> on|off] /plugin [install|enable|disable|marketplace|reload ...] /reload-plugins /skills [reload] /agents [list|open <name>|close <name>] /hooks /output-style [name] /history /compact /rewind [n] /status /context /timings /doctor /copy [n] /export [file] /resume [n|id] /diff [n] /init /workfriend /agent-team [open|close] /agent-skill [open|close|status] /permissions [allow|deny|remove <rule>] /memory [edit <n>] /<skill-or-command> [args] /exit /quit /bye",
         };
         return { handled: true };
       case "config":
@@ -1179,6 +1271,7 @@ export class QueryEngine {
         return { handled: true };
       }
       case "clear":
+        this.retainedWork = undefined;
         this.messages = [];
         this.toolDiscovery.reset();
         this.invalidateUsageAnchor();
@@ -1186,6 +1279,13 @@ export class QueryEngine {
         yield { type: "session_cleared" };
         yield { type: "messages_updated", messages: [] };
         yield { type: "command", kind: "info", message: "Conversation cleared." };
+        return { handled: true };
+      case "billing":
+        try {
+          yield { type: "command", kind: "info", message: await reconcileSessionBilling(this.toolContext, args) };
+        } catch (error) {
+          yield { type: "command", kind: "error", message: "账单查询失败。" + (error instanceof Error ? error.message : String(error)) };
+        }
         return { handled: true };
       case "cost":
         yield {
@@ -1339,6 +1439,13 @@ export class QueryEngine {
           message: await formatProjectSessionHistory(this.toolContext.cwd),
         };
         return { handled: true };
+      case "timings": {
+        const t = this.getTurnTimings();
+        yield { type: "command", kind: "info", message: t
+          ? `Queue ${t.queueMs} ms · Model ${t.modelMs} ms · Tools ${t.toolsMs} ms · Summary ${t.summaryMs} ms`
+          : "No turn timing data yet." };
+        return { handled: true };
+      }
       case "compact": {
         const controller = new AbortController();
         this.abortController = controller;

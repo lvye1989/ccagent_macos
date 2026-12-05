@@ -12,6 +12,14 @@ ComfyUI 接入官方本地 stdio MCP，支持 uvx 固定版本和复用已有程
 
 SketchUp 接入社区 `sketchup-mcp2` 0.4.0，支持复用本机专用运行环境、端口配置与只读模型连接检查；本机 SketchUp 2025 已完成签名扩展安装和基础建模／导出实测。使用步骤和验收边界见 [SketchUp MCP Web](sketchup-mcp-web.md)。
 
+### SSH Node
+
+先在运行 CCAGENT 的电脑打开 SSH Node，再在「插件 → 发现 → SSH Node」点击「添加并连接」。选择「测试连接」可实际调用 `ssh_node_status`，核对客户端版本、工作空间节点数和已连接远端数。聊天中可以说「用 SSH Node 查看当前节点状态」。使用同一 CCAGENT 账号启动 CLI 时，可在 `/mcp` 查看 `app-ssh-node`。
+
+Windows 默认复用当前系统用户安装的 SSH Node 及其工作空间。自定义安装位置时，在 SSH Node「MCP 接入」导出正式 MCP JSON，并在启动 CCAGENT 的环境中将 `CCAGENT_SSH_NODE_MCP_CONFIG` 指向该文件的绝对路径。已有手动配置的 `ssh-node` 可在 MCP 管理中继续使用。
+
+连接测试只查询本机状态。节点配置、SSH 密码和主机信任继续由 SSH Node 管理。远程任务按 SSH Node 的 Leader Codex、Worker Codex 与验收流程执行。
+
 - Google：沿用 Google Workspace MCP OAuth。服务端已配置 `GOOGLE_MCP_CLIENT_ID` / `GOOGLE_MCP_CLIENT_SECRET` 时可直接安装，否则在窗口填写自己的 OAuth Web 客户端。重定向 URI 为 `http://127.0.0.1:53682/oauth/callback`。安装后点击「授权连接」才打开浏览器；组织管理员须启用相应服务，仍受 Google 的权限限制。
 - GitHub：填写 Personal Access Token，连接官方 `https://api.githubcopilot.com/mcp/`。
 - Linear：填写 API Key，连接官方 `https://mcp.linear.app/mcp`。

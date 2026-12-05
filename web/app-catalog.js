@@ -4,8 +4,9 @@ function node(tag, className = "", value = "") {
   const element = document.createElement(tag); element.className = className; element.textContent = value; return element;
 }
 const statusLabels = { available: "未安装", connected: "已连接", degraded: "工具加载异常", pending: "连接中", failed: "连接失败", disabled: "已断开", conflict: "配置已变更" };
+const connectionOnlyApps = ["canva", "figma", "autocad", "ssh-node"];
 function status(app) {
-  if (["canva", "figma", "autocad"].includes(app.id) && app.state === "available") return app.auth === "local" ? "未配置" : "未连接";
+  if (connectionOnlyApps.includes(app.id) && app.state === "available") return app.auth === "local" ? "未配置" : "未连接";
   if (app.auth === "oauth" && app.state === "pending") return "待授权 / 连接中";
   if (app.auth === "local" && app.state === "connected") return "MCP 已连接";
   return ["google", "oauth"].includes(app.auth) && app.state === "failed" ? "待授权 / 连接失败" : statusLabels[app.state] || "待连接";
@@ -42,19 +43,21 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
   let photoshopRequestPending = false, photoshopGeneration = 0;
   let comfyTest, comfyRequestPending = false, comfyGeneration = 0;
   let sketchupTest, sketchupRequestPending = false, sketchupGeneration = 0;
+  let sshNodeTest, sshNodeRequestPending = false, sshNodeGeneration = 0;
   const workspaceNode = $("workspace-path");
   let photoshopWorkspace = workspaceNode?.textContent || "";
   const appIsVisible = (app) => !$('plugin-dialog-overlay').classList.contains('hidden') && $('plugin-dialog-title').textContent === app.name;
-  function syncPhotoshopWorkspace() {
+  function syncTestWorkspace() {
     const next = workspaceNode?.textContent || "";
     if (next === photoshopWorkspace) return false;
     photoshopWorkspace = next; photoshopGeneration++; photoshopTest = undefined;
     comfyGeneration++; comfyTest = undefined;
     sketchupGeneration++; sketchupTest = undefined;
+    sshNodeGeneration++; sshNodeTest = undefined;
     return true;
   }
   if (workspaceNode) new window.MutationObserver(() => {
-    if (syncPhotoshopWorkspace() && ["photoshop", "comfyui", "sketchup"].includes(shownApp?.id) && appIsVisible(shownApp)) show(state.apps.find((item) => item.id === shownApp.id) || shownApp);
+    if (syncTestWorkspace() && ["photoshop", "comfyui", "sketchup", "ssh-node"].includes(shownApp?.id) && appIsVisible(shownApp)) show(state.apps.find((item) => item.id === shownApp.id) || shownApp);
   }).observe(workspaceNode, { childList: true, characterData: true, subtree: true });
   function setDialogBusy(busy) {
     for (const button of document.querySelectorAll('#plugin-dialog-actions button, .app-test-actions button')) button.disabled = busy;
@@ -77,6 +80,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
       state.apps = (await api("/api/apps/action", { method: "POST", body: JSON.stringify({ id: app.id, op, credentials }) })).apps;
       $("plugin-dialog-body").querySelectorAll("input").forEach((input) => { input.value = ""; });
       renderAll();
+      if (app.id === "ssh-node") sshNodeTest = undefined;
       if (op === "install") {
         if (app.id === "photoshop") photoshopTest = undefined;
         if (app.id === "comfyui") comfyTest = undefined;
@@ -92,6 +96,7 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
     state.loading = true;
     if (app.id === "comfyui") comfyTest = undefined;
     if (app.id === "sketchup") sketchupTest = undefined;
+    if (app.id === "ssh-node") sshNodeTest = undefined;
     try {
       await api("/api/mcp/action", { method: "POST", body: JSON.stringify({ name: app.serverName, op }) });
       await refresh(); show(state.apps.find((item) => item.id === app.id));
@@ -101,16 +106,16 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
   }
   async function testComfy(app) {
     if (state.loading) return;
-    syncPhotoshopWorkspace();
+    syncTestWorkspace();
     const generation = comfyGeneration;
     state.loading = true; comfyRequestPending = true; comfyTest = { pending: true };
     show(app);
     try {
       const result = await api("/api/apps/comfyui/test", { method: "POST", body: JSON.stringify({}) });
-      syncPhotoshopWorkspace();
+      syncTestWorkspace();
       if (generation === comfyGeneration) comfyTest = { result };
     } catch (error) {
-      syncPhotoshopWorkspace();
+      syncTestWorkspace();
       if (generation === comfyGeneration) comfyTest = { result: { ok: false, message: error.message || "测试请求失败，请重试。" } };
     } finally {
       state.loading = false; comfyRequestPending = false;
@@ -145,16 +150,16 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
   }
   async function testSketchup(app) {
     if (state.loading) return;
-    syncPhotoshopWorkspace();
+    syncTestWorkspace();
     const generation = sketchupGeneration;
     state.loading = true; sketchupRequestPending = true; sketchupTest = { pending: true };
     show(app);
     try {
       const result = await api("/api/apps/sketchup/test", { method: "POST", body: JSON.stringify({}) });
-      syncPhotoshopWorkspace();
+      syncTestWorkspace();
       if (generation === sketchupGeneration) sketchupTest = { result };
     } catch (error) {
-      syncPhotoshopWorkspace();
+      syncTestWorkspace();
       if (generation === sketchupGeneration) sketchupTest = { result: { ok: false, message: error.message || "测试请求失败，请重试。" } };
     } finally {
       state.loading = false; sketchupRequestPending = false;
@@ -187,9 +192,65 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
     }
     panel.append(output); body.append(panel);
   }
+  async function testSshNode(app) {
+    if (state.loading || app.state === "disabled") return;
+    syncTestWorkspace();
+    const generation = sshNodeGeneration;
+    state.loading = true;
+    sshNodeRequestPending = true;
+    show(app);
+    try {
+      const result = await api("/api/apps/ssh-node/test", { method: "POST", body: JSON.stringify({}) });
+      syncTestWorkspace();
+      if (generation === sshNodeGeneration) sshNodeTest = result;
+    } catch (error) {
+      syncTestWorkspace();
+      if (generation === sshNodeGeneration) sshNodeTest = { ok: false, message: error.message || "测试请求失败，请重试。" };
+    } finally {
+      state.loading = false;
+      sshNodeRequestPending = false;
+      if (appIsVisible(app)) show(state.apps.find((item) => item.id === app.id) || app);
+    }
+  }
+  function sshNodeTesting(body, app) {
+    const panel = node("section", "app-test-panel");
+    panel.setAttribute("aria-label", "SSH Node 连接测试");
+    panel.append(node("h3", "", "SSH Node 连接测试"), node("p", "app-test-hint", "测试仅读取本机 SSH Node 服务和节点状态。"));
+    const actions = node("div", "app-test-actions");
+    const button = node("button", "", "测试连接");
+    button.type = "button";
+    button.dataset.sshNodeTest = "connection";
+    button.disabled = app.state === "disabled";
+    button.addEventListener("click", () => testSshNode(app));
+    actions.append(button);
+    panel.append(actions);
+    const output = node("div", "app-test-result");
+    output.setAttribute("role", "status");
+    output.setAttribute("aria-live", "polite");
+    if (sshNodeRequestPending) {
+      output.setAttribute("aria-busy", "true");
+      output.append(node("p", "", "正在读取 SSH Node 服务和节点状态…"));
+    } else if (!sshNodeTest || app.state === "disabled") {
+      output.append(node("p", "", app.state === "disabled" ? "请重新连接后测试。" : "尚未执行连接测试。"));
+    } else {
+      const ok = sshNodeTest.ok === true;
+      output.classList.add(ok ? "app-test-success" : "app-test-error");
+      output.append(node("strong", "", ok ? "SSH Node 连接测试通过" : "SSH Node 连接测试失败"));
+      output.append(node("p", "", sshNodeTest.message || "未收到有效的 SSH Node 连接状态。"));
+      if (typeof sshNodeTest.version === "string" && /^[\w.+-]{1,80}$/.test(sshNodeTest.version)) {
+        output.append(node("p", "app-test-detail", `SSH Node 版本：${sshNodeTest.version}`));
+      }
+      for (const [key, label] of [["toolCount", "MCP 工具数"], ["nodeCount", "节点数"], ["connectedRemote", "已连接远程节点数"]]) {
+        const count = sshNodeTest[key];
+        if (Number.isSafeInteger(count) && count >= 0) output.append(node("p", "app-test-detail", `${label}：${count}`));
+      }
+    }
+    panel.append(output);
+    body.append(panel);
+  }
   async function testPhotoshop(app, mode) {
     if (state.loading) return;
-    syncPhotoshopWorkspace();
+    syncTestWorkspace();
     const generation = photoshopGeneration, workspace = photoshopWorkspace;
     state.loading = true;
     photoshopRequestPending = true;
@@ -197,10 +258,10 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
     show(app);
     try {
       const result = await api("/api/apps/photoshop/test", { method: "POST", body: JSON.stringify({ mode }) });
-      syncPhotoshopWorkspace();
+      syncTestWorkspace();
       if (generation === photoshopGeneration) photoshopTest = { mode, result, workspace: typeof result?.workspace === "string" ? result.workspace : workspace };
     } catch (error) {
-      syncPhotoshopWorkspace();
+      syncTestWorkspace();
       if (generation === photoshopGeneration) photoshopTest = { mode, workspace, result: { ok: false, message: error.message || "测试请求失败，请重试。" } };
     } finally {
       state.loading = false;
@@ -256,20 +317,20 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
     const grid = node("div", "app-grid");
     for (const app of apps) {
       const card = node("button", "app-card"); card.type = "button"; card.dataset.appId = app.id;
-      card.setAttribute("aria-label", `${app.name}，${status(app)}，${app.installed ? "管理连接" : ["canva", "figma", "autocad"].includes(app.id) ? "查看并连接" : "查看并安装"}`);
+      card.setAttribute("aria-label", `${app.name}，${status(app)}，${app.installed ? "管理连接" : connectionOnlyApps.includes(app.id) ? "查看并连接" : "查看并安装"}`);
       card.addEventListener("click", () => show(app));
       const top = node("span", "app-card-top");
       top.append(appIcon(app.id), node("span", `app-status app-status-${app.state}`, status(app)));
       card.append(top, node("strong", "app-card-name", app.name), node("span", "app-card-description", app.description));
       const bottom = node("span", "app-card-bottom");
-      bottom.append(node("span", "", app.category), node("span", "app-card-cta", app.installed ? "管理连接 ↗" : ["canva", "figma", "autocad"].includes(app.id) ? "添加连接 +" : "连接并安装 +"));
+      bottom.append(node("span", "", app.category), node("span", "app-card-cta", app.installed ? "管理连接 ↗" : connectionOnlyApps.includes(app.id) ? "添加连接 +" : "连接并安装 +"));
       card.append(bottom); grid.append(card);
     }
     block.append(grid); container.append(block);
   }
   function show(app) {
     if (!app) return;
-    syncPhotoshopWorkspace();
+    syncTestWorkspace();
     shownApp = app;
     const fields = {};
     const input = (body, key, label, optional = false, type = "password", value = "") => {
@@ -283,10 +344,14 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
         { label: app.state === "disabled" ? "重新连接" : "重新检测", onClick: () => connection(app, app.state === "disabled" ? "open" : "reconnect") },
         ...(app.state !== "disabled" ? [{ label: "断开连接", onClick: () => connection(app, "close") }] : []),
         { label: "卸载", className: "danger", onClick: () => dialog(`卸载 ${app.name}？`, "UNINSTALL", (body) => {
+          if (app.id === "ssh-node") {
+            body.append(node("p", "", "将移除当前账号中的 SSH Node 应用入口和 MCP 配置。节点和凭据继续由本机 SSH Node 管理。"));
+            return;
+          }
           body.append(node("p", "", app.id === "sketchup" ? "将移除当前账号中的应用入口和 MCP 配置。本机 SketchUp、模型文件和已安装的 RBZ 扩展会保留；如需移除原生扩展，请在 SketchUp 扩展管理器中操作。" : app.id === "comfyui" ? "将移除当前账号中的应用入口和 MCP 配置。本机 ComfyUI、模型和工作流会保留。" : app.id === "autocad" ? "将移除当前账号中的应用入口和 MCP 配置。本机 AutoCAD、MCP 程序及 DWG / DXF 图纸会保留。" : app.id === "figma" ? "将移除当前账号中的应用入口和 MCP 配置。本机 Figma、设计文件及桌面版 MCP 设置会保留。" : app.auth === "local" ? "将移除当前账号中的应用入口和 MCP 配置。本机 Photoshop、已有文档和导出的测试文件会保留。" : "将移除当前账号中的应用入口、MCP 配置和专用令牌。远端资料不会删除；第三方授权可在对应平台的账号设置中撤销。"));
         }, [{ label: "取消", onClick: () => show(app) }, { label: "确认卸载", className: "danger", onClick: () => mutate(app, "uninstall") }]) },
       ]), { label: "完成", onClick: closeDialog },
-    ] : [{ label: "取消", onClick: closeDialog }, { label: ["canva", "figma", "autocad"].includes(app.id) ? "添加并连接" : "安装并连接", className: "primary", onClick: () => {
+    ] : [{ label: "取消", onClick: closeDialog }, { label: connectionOnlyApps.includes(app.id) ? "添加并连接" : "安装并连接", className: "primary", onClick: () => {
       const credentials = Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, value.value.trim()]));
       if (app.auth === "token" && !credentials.token) return toast("请先填写应用令牌。");
       if (app.auth === "google" && ((!app.googleConfigured && (!credentials.clientId || !credentials.clientSecret)) || (!!credentials.clientId !== !!credentials.clientSecret))) return toast("请同时填写 Google 客户端 ID 和客户端密钥。");
@@ -302,7 +367,10 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
     dialog(app.name, "应用连接", (body) => {
       const hero = node("div", "app-dialog-summary"); hero.append(appIcon(app.id), node("p", "", app.description)); body.append(hero);
       body.append(node("p", "", app.note));
-      const links = node("div", "app-dialog-links"); links.append(external("访问官网 ↗", app.url), external(["google", "oauth"].includes(app.auth) ? "授权配置指南 ↗" : app.auth === "local" ? "MCP 项目说明 ↗" : "获取令牌 ↗", app.help)); body.append(links);
+      const links = node("div", "app-dialog-links");
+      if (app.url) links.append(external("访问官网 ↗", app.url));
+      if (app.help) links.append(external(["google", "oauth"].includes(app.auth) ? "授权配置指南 ↗" : app.auth === "local" ? "MCP 项目说明 ↗" : "获取令牌 ↗", app.help));
+      if (links.childElementCount) body.append(links);
       if (app.id === "photoshop") body.append(node("p", "app-connection-note", "需要本机安装并运行 Photoshop；MCP 是社区开源桥接工具，Photoshop 本体需自行获得授权。纯云端 Web 需要本地连接器，无需填写 API Key。"));
       if (app.id === "comfyui") body.append(node("p", "app-connection-note", "ComfyUI 必须运行在托管 CCAGENT 的同一台电脑上；纯云端部署无法通过浏览器的 localhost 访问你的电脑。无需填写 API Key。"));
       if (app.id === "sketchup") body.append(node("p", "app-connection-note", "需要在托管 CCAGENT 的同一台电脑上安装并打开 SketchUp，再按 MCP 项目说明手动安装 RBZ 扩展。扩展需监听本机回环地址，端口与 MCP 配置一致；纯云端 Web 需要本地连接器。无需填写 API Key。"));
@@ -310,11 +378,12 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
       if (app.id === "autocad") body.append(node("p", "app-connection-note", "使用社区 AutoCAD MCP，需要本机 Windows、AutoCAD 和 MCP 运行环境。所有图纸操作请使用专用工作目录；请先用副本验证。添加入口不会安装 AutoCAD，也不会自动执行图纸命令。"));
       if (app.installed) {
         body.append(node("p", "", `连接状态：${status(app)} · 可用工具：${app.tools}`));
-        if (app.state === "failed" || app.state === "degraded") body.append(node("p", "app-connection-note", app.auth === "local" ? ["autocad", "figma"].includes(app.id) ? `请检查 ${app.name} 与 MCP 运行环境、本机地址或程序路径及当前账号访问权限，再重新检测。MCP 已连接表示工具服务可用，实际操作结果将在对话中反馈。` : `请检查本机 MCP 是否已准备就绪、${app.name} 是否正在运行，再重新检测；MCP 连接与实机测试会分别显示结果。` : app.auth === "oauth" ? "请点击‘授权连接’并在浏览器中完成授权；若仍无法连接，请检查平台账号权限和网络后重新检测。" : app.auth === "google" ? "请完成浏览器授权。若仍无法连接，请检查 Google 客户端、组织权限或网络后重新检测。" : "请检查令牌权限和网络；如需更换令牌，可卸载后重新连接。"));
+        if (app.state === "failed" || app.state === "degraded") body.append(node("p", "app-connection-note", app.id === "ssh-node" ? "请在运行 CCAGENT 的电脑上检查 SSH Node 安装与 MCP 接入配置，然后重新检测。" : app.auth === "local" ? ["autocad", "figma"].includes(app.id) ? `请检查 ${app.name} 与 MCP 运行环境、本机地址或程序路径及当前账号访问权限，再重新检测。MCP 已连接表示工具服务可用，实际操作结果将在对话中反馈。` : `请检查本机 MCP 是否已准备就绪、${app.name} 是否正在运行，再重新检测；MCP 连接与实机测试会分别显示结果。` : app.auth === "oauth" ? "请点击‘授权连接’并在浏览器中完成授权；若仍无法连接，请检查平台账号权限和网络后重新检测。" : app.auth === "google" ? "请完成浏览器授权。若仍无法连接，请检查 Google 客户端、组织权限或网络后重新检测。" : "请检查令牌权限和网络；如需更换令牌，可卸载后重新连接。"));
         if (app.state === "conflict") body.append(node("p", "app-connection-note", "配置已由其他设置修改或覆盖。请前往 MCP 服务检查，避免删除其他配置。"));
         if (app.id === "photoshop" && app.state !== "conflict") photoshopTesting(body, app);
         if (app.id === "comfyui" && app.state !== "conflict") comfyTesting(body, app);
         if (app.id === "sketchup" && app.state !== "conflict") sketchupTesting(body, app);
+        if (app.id === "ssh-node" && app.state !== "conflict") sshNodeTesting(body, app);
       } else {
         if (app.auth === "google") {
           body.append(node("p", "", app.googleConfigured ? "已检测到服务端 Google OAuth 客户端，可直接安装；也可填写自己的客户端。" : "请填写 Google OAuth Web 客户端，重定向 URI 设置为 http://127.0.0.1:53682/oauth/callback。安装后点击‘授权连接’。"));
@@ -345,10 +414,10 @@ export function createAppCatalog({ api, toast, dialog, closeDialog, state, rende
           input(body, "mcpExecutable", "已安装的 sketchup-mcp2 可执行文件绝对路径", true, "text");
           body.append(node("p", "app-credential-hint", "留空 MCP 路径时优先复用本机已安装的专用运行环境，否则使用 uvx 运行 sketchup-mcp2 0.4.0。使用 uvx 需要已安装 uv 和 Python 3.10 以上，首次连接可能下载 MCP 工具。端口默认为 9876，可填写已安装的 sketchup-mcp2.exe 绝对路径。安装此入口不会自动安装 SketchUp 的 RBZ 扩展。"));
         }
-        body.append(node("p", "app-credential-hint", app.auth === "local" ? ["figma", "autocad"].includes(app.id) ? "添加入口会在当前账号中登记本机 MCP 服务；桌面软件和 MCP 运行环境需按项目说明另行准备。工具调用继续遵循当前权限设置。" : "安装会在当前账号中登记本机 MCP 服务。工具调用继续遵循当前权限设置；安装完成后可单独执行实机测试。" : app.auth === "oauth" ? "授权由对应平台确认，连接配置和客户端凭据保存在当前账号的本机私有配置目录。工具调用继续遵循当前权限设置。" : "凭据仅保存在当前账号的本机私有配置目录，不写入工作文件夹。连接后，工具调用继续遵循当前权限设置。"));
+        body.append(node("p", "app-credential-hint", app.id === "ssh-node" ? "连接配置将保存到当前账号。测试连接可确认 CCAGENT 能调用本机 SSH Node。" : app.auth === "local" ? ["figma", "autocad"].includes(app.id) ? "添加入口会在当前账号中登记本机 MCP 服务；桌面软件和 MCP 运行环境需按项目说明另行准备。工具调用继续遵循当前权限设置。" : "安装会在当前账号中登记本机 MCP 服务。工具调用继续遵循当前权限设置；安装完成后可单独执行实机测试。" : app.auth === "oauth" ? "授权由对应平台确认，连接配置和客户端凭据保存在当前账号的本机私有配置目录。工具调用继续遵循当前权限设置。" : "凭据仅保存在当前账号的本机私有配置目录，不写入工作文件夹。连接后，工具调用继续遵循当前权限设置。"));
       }
     }, actions);
-    if ((photoshopRequestPending && app.id === "photoshop") || (comfyRequestPending && app.id === "comfyui") || (sketchupRequestPending && app.id === "sketchup")) setDialogBusy(true);
+    if ((photoshopRequestPending && app.id === "photoshop") || (comfyRequestPending && app.id === "comfyui") || (sketchupRequestPending && app.id === "sketchup") || (sshNodeRequestPending && app.id === "ssh-node")) setDialogBusy(true);
   }
   return { render, show, refresh };
 }

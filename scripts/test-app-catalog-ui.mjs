@@ -11,6 +11,7 @@ const calls = [], messages = [];
 let photoshopReply, releasePhotoshopTest, delayPhotoshopTest = false;
 let comfyReply, releaseComfyTest, delayComfyTest = false;
 let sketchupReply, releaseSketchupTest, delaySketchupTest = false;
+let sshNodeReply, releaseSshNodeTest, delaySshNodeTest = false;
 let apps = COMMON_APPS.map((app) => ({ ...app, state: "available", installed: false, tools: 0, googleConfigured: false, oauthConfigured: false }));
 const api = async (route, options) => {
   const body = options?.body ? JSON.parse(options.body) : null; calls.push({ route, body });
@@ -42,6 +43,10 @@ const api = async (route, options) => {
     if (delaySketchupTest) await new Promise((resolve) => { releaseSketchupTest = resolve; });
     if (sketchupReply instanceof Error) throw sketchupReply;
     return structuredClone(sketchupReply);
+  }
+  if (route === "/api/apps/ssh-node/test") {
+    if (delaySshNodeTest) await new Promise((resolve) => { releaseSshNodeTest = resolve; });
+    return structuredClone(sshNodeReply);
   }
   if (route === "/api/account/status") return { user: { id: "catalog-account" } };
   throw new Error(`Unexpected test route ${route}`);
@@ -306,6 +311,36 @@ try {
   clickAction("确认卸载"); await flush();
   assert.ok(!$("installed-sidebar-list").textContent.includes("SketchUp"));
   assert.equal(calls.filter((call) => call.route === "/api/apps/action" && call.body.id === "sketchup").at(-1).body.op, "uninstall");
+
+  document.querySelector('[data-app-id="ssh-node"]').click();
+  const sshNodeTestButton = () => document.querySelector('[data-ssh-node-test="connection"]');
+  assert.equal($("plugin-dialog-body").querySelectorAll("input").length, 0);
+  assert.equal(sshNodeTestButton(), null);
+  clickAction("添加并连接"); await flush();
+  assert.deepEqual(calls.find((call) => call.route === "/api/apps/action" && call.body.id === "ssh-node").body, { id: "ssh-node", op: "install", credentials: {} });
+  assert.match(document.querySelector(".app-test-result").textContent, /尚未执行连接测试/);
+  sshNodeReply = { ok: false, message: "本机连接读取失败" };
+  sshNodeTestButton().click(); await flush();
+  assert.match(document.querySelector(".app-test-error").textContent, /本机连接读取失败/);
+  sshNodeReply = { ok: true, message: "本机连接正常", toolCount: 12, version: "0.0.1", nodeCount: 1, connectedRemote: 0 };
+  delaySshNodeTest = true;
+  sshNodeTestButton().click();
+  assert.ok(sshNodeTestButton().disabled);
+  assert.equal(document.querySelector(".app-test-result").getAttribute("aria-busy"), "true");
+  $("workspace-path").textContent = "C:\\fixture\\ssh-node-workspace"; await flush();
+  releaseSshNodeTest(); await flush(); delaySshNodeTest = false;
+  assert.match(document.querySelector(".app-test-result").textContent, /尚未执行连接测试/, "Earlier workspace's late SSH Node reply is discarded");
+  sshNodeTestButton().click(); await flush();
+  assert.deepEqual(calls.find((call) => call.route === "/api/apps/ssh-node/test").body, {});
+  assert.match(document.querySelector(".app-test-success").textContent, /SSH Node 版本：0\.0\.1/);
+  assert.match(document.querySelector(".app-test-success").textContent, /已连接远程节点数：0/);
+  clickAction("断开连接"); await flush();
+  assert.ok(sshNodeTestButton().disabled);
+  clickAction("重新连接"); await flush();
+  assert.ok(!sshNodeTestButton().disabled);
+  clickAction("卸载");
+  assert.match($("plugin-dialog-body").textContent, /节点和凭据继续由本机 SSH Node 管理/);
+  clickAction("确认卸载"); await flush();
 
   document.querySelector('[data-app-id="canva"]').click();
   assert.equal(document.querySelector('input[name="clientId"]').type, "password");

@@ -6,7 +6,7 @@ import { openAccountCenter } from '../web/account-center.js';
 
 const origin = 'https://accounts.example.test', local = 'http://127.0.0.1:4174';
 const fixtureTicket = 'T'.repeat(43);
-const ticketReply = () => ({ ticket: fixtureTicket, expiresAt: new Date(Date.now() + 30000).toISOString(), userId: 'fixture-user', origin });
+const ticketReply = () => ({ ticket: fixtureTicket, expiresAt: new Date(Date.now() + 30000).toISOString(), expiresInMs: 30000, userId: 'fixture-user', origin });
 const response = (value, status = 200) => ({ ok: status >= 200 && status < 300, status, json: async () => value });
 const tick = () => new Promise(resolve => setTimeout(resolve, 0));
 async function until(check, description) { for (let i = 0; i < 200; i++) { if (check()) return; await tick(); } assert.fail(description); }
@@ -85,8 +85,10 @@ await scenario(async ({ calls, popups, start, ready, complete, send, channel, me
 
 await scenario(async ({ popups, start, ready, setFetcher }) => {
   for (const value of [
-    { ...ticketReply(), expiresAt: new Date(Date.now() - 1000).toISOString() },
-    { ...ticketReply(), expiresAt: new Date(Date.now() + 180000).toISOString() },
+    { ...ticketReply(), expiresInMs: 0 },
+    { ...ticketReply(), expiresInMs: 180000 },
+    { ...ticketReply(), expiresInMs: null },
+    { ...ticketReply(), expiresInMs: undefined, expiresAt: new Date(Date.now() - 1000).toISOString() },
     { ...ticketReply(), origin: 'https://other.example.test' },
     { ...ticketReply(), ticket: 'bad ticket with whitespace' },
   ]) {
@@ -95,6 +97,15 @@ await scenario(async ({ popups, start, ready, setFetcher }) => {
   }
   setFetcher(() => response({ code: 'state_expired', error: '<img src=x onerror=alert(1)>secret' }, 503));
   const outcome = start('/account'); ready(popups.at(-1)); await outcome.finished; assert.match(outcome.error.message, /已过期/); assert.doesNotMatch(outcome.error.message, /img|secret/);
+});
+
+await scenario(async ({ popups, start, ready, complete, setFetcher }) => {
+  for (const expiresAt of [-44_460_000, 44_460_000].map(offset => new Date(Date.now() + offset).toISOString())) {
+    setFetcher(() => response({ ...ticketReply(), expiresAt }));
+    const outcome = start('/admin'); const popup = popups.at(-1); ready(popup);
+    await until(() => popup.sent.length === 1, 'The remaining lifetime is independent of browser clock skew');
+    complete(popup); await outcome.finished; assert.equal(outcome.error, undefined);
+  }
 });
 
 await scenario(async ({ calls, popups, start, ready, blockPopup, fireTimer, timers, messageListeners, setFetcher }) => {

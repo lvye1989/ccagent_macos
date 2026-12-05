@@ -3,22 +3,31 @@
  */
 
 import type Anthropic from "@anthropic-ai/sdk";
+import { randomUUID } from "node:crypto";
+import { executionHash, recordExecution, type ExecutionScope } from "../session/execution.js";
+import { PlatformServiceError, type PlatformCallReceipt } from "../platform/gatewayClient.js";
+import { APIError } from "@anthropic-ai/sdk";
 import { requirePlatformScope } from "../platform/account.js";
 import type { MessageParam } from "@anthropic-ai/sdk/resources/messages.js";
 import {
   checkPermission,
+  isPrivatePresentationReview,
   loadPermissionSettings,
   matchesPermissionRule,
+  PermissionModeChanged,
   type PermissionDecision,
   type PermissionMode,
   type PermissionRequest,
   type PermissionRuleSet,
   type PermissionSettings,
 } from "../permissions/permissions.js";
+import { pluginApprovalRule, pluginMayRequireApproval } from "../plugins/approvalRules.js";
+import { measureStage, currentTurnTimings } from "./turnTimings.js";
 import { streamMessage } from "../services/api/streaming.js";
 import { assertApplicationProtection } from "../permissions/applicationProtection.js";
-import { DEFAULT_MAX_TOKENS, ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT } from "../services/api/client.js";
-import { officialModelPrefix } from "../platform/serviceState.js";
+import { ESCALATED_MAX_TOKENS, MAX_OUTPUT_TOKENS_RECOVERY_LIMIT } from "../services/api/client.js";
+import { DeepSeekStreamError } from "../services/api/providers/deepseekChat.js";
+import { canAdaptThinkingAfterLimit } from "../utils/thinking.js";
 import type { QuerySource } from "../services/api/withRetry.js";
 import { compactMessages } from "../context/compaction.js";
 import { findEnabledToolByName, getEnabledToolManifest, type EnabledToolManifest } from "../tools/index.js";
@@ -41,8 +50,7 @@ import { endComputerUseIndicatorSession } from "../tools/computerUseIndicator.js
 import { preflightRhinoActionWithJev, preflightRhinoInspectWithJev, type RhinoJevPreapproval } from "../tools/rhinoTools.js";
 import { getCachedRhinoObservation } from "../tools/rhinoBackend.js";
 import { canDispatchRhinoFastStep, decideRhinoSequenceBatchWithJev, RHINO_FAST_ACTIONS, type RhinoJevBatchStep, type RhinoJevDecision, type RhinoJevProposedAction } from "../tools/rhinoJev.js";
-import { reserveMailSendAttempt } from "../tools/mailPolicy.js";
-import { isMailPowerEnabled, mailPowerForOperation } from "../config/mailPowerSettings.js";
+import { checkDispatchGuard } from "../permissions/dispatchGuards.js";
 import { validateMailInput } from "../tools/mailTool.js";
 import { validateRhinoFastInput } from "../tools/rhinoSequence.js";
 import {
@@ -59,6 +67,9 @@ import { resolveProfile } from "../services/api/providers/profile.js";
 import { appendRuntimeContext, type RuntimeEnvironmentContext } from "../context/runtimeContext.js";
 import { ToolDiscovery, TOOL_SEARCH_NAME } from "../tools/toolDiscovery.js";
 import { fileHistoryTrackEdit } from "../session/fileHistory.js";
+import { unverifiedPresentationLinks } from "../tools/powerpointDelivery.js";
+import { mentionsPresentation, presentationToolMenu, type ExpansionTool } from "../context/powerpoint.js";
+import { hasInspectedSource, isPresentationExpansion } from "../context/presentationExpansion.js";
 import { setToolStatus } from "../state/toolStatusStore.js";
 import * as path from "node:path";
 import { calculateTokenWarningState, type TokenWarningResult } from "../context/autoCompact.js";
@@ -70,6 +81,7 @@ import {
   runSubagentStopHooks,
 } from "../hooks/index.js";
 
+/** Turn budget for bounded callers such as unattended schedules. */
 export const MAX_TOOL_TURNS = 50;
 
 /**
@@ -82,11 +94,19 @@ export const MAX_TOOL_TURNS = 50;
 const MAX_OUTPUT_TOKENS_RECOVERY_PROMPT =
   "Output token limit hit. Resume directly — no apology, no recap of what you were doing. " +
   "Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.";
+const TRUNCATED_TOOL_RECOVERY_PROMPT =
+  "Output token limit hit inside a tool turn. None of the tool calls in that response were executed. " +
+  "Continue the original task from the last confirmed tool results. Do not repeat successful operations. " +
+  "Issue just one small, complete tool call at a time. For file generation, write a small first section to a new file, " +
+  "then use targeted Edit calls anchored on the last confirmed text to extend it. Read existing files before editing. " +
+  "Do not resend the full file or the previous batch. Verify the finished result before delivery.";
 
 export type LoopTerminationReason =
   | "completed"
   | "aborted"
   | "model_error"
+  | "output_limit"
+  | "delivery_review_failed"
   | "max_turns"
   | "blocking_limit";
 
@@ -119,8 +139,8 @@ export type AgenticLoopEvent =
       input: Record<string, unknown>;
       result: ToolResult;
     }
-  | { type: "assistant_message"; message: MessageParam }
-  | { type: "tool_result_message"; message: MessageParam }
+  | { type: "assistant_message"; message: MessageParam; executionScope?: ExecutionScope }
+  | { type: "tool_result_message"; message: MessageParam; executionScope?: ExecutionScope }
   | { type: "messages_updated"; messages: MessageParam[] }
   | { type: "turn_complete"; reason: LoopTerminationReason; turnCount: number }
   | { type: "token_warning"; warning: TokenWarningResult }
@@ -151,7 +171,7 @@ export type AgenticLoopEvent =
        * cleanly instead of concatenating onto the truncated output.
        */
       type: "stream_restart";
-      reason: "max_tokens_escalation" | "reactive_compact";
+      reason: "max_tokens_escalation" | "output_limit_continuation" | "reactive_compact" | "presentation_review" | "presentation_expansion_fallback";
     }
   | {
       /**
@@ -174,6 +194,8 @@ export type AgenticLoopEvent =
   | { type: "error"; error: Error };
 
 export interface AgenticLoopResult {
+  /** Text actually delivered by a normally finished response, excluding exhausted truncation recovery. */
+  deliveredText?: string;
   state: LoopState;
   usage: Usage;
   lastCallUsage: Usage;
@@ -364,7 +386,7 @@ function partitionToolCalls(blocks: ToolUseBlock[], context: ToolContext): ToolB
   const batches: ToolBatch[] = [];
   for (const block of blocks) {
     const tool = findContextTool(context, block.name);
-    const safe = !!tool?.isConcurrencySafe?.(
+    const safe = !pluginMayRequireApproval(block.name) && !!tool?.isConcurrencySafe?.(
       (block.input as Record<string, unknown>) ?? {},
     );
     const last = batches[batches.length - 1];
@@ -381,6 +403,7 @@ interface RunOneToolReturn {
   execution: ToolExecutionResult;
   permissionRequest?: PermissionRequest;
   rawResult?: ToolResult;
+  persistedResult?: ToolResult;
   rhinoJevDecision?: RhinoJevDecision;
   toolDispatched?: boolean;
 }
@@ -401,8 +424,34 @@ async function runOneToolBlock(
   context: ToolContext,
   options: RunToolsOptions,
 ): Promise<RunOneToolReturn> {
+  const startedAt = Date.now();
+  if (context.recordExecutionEvent) await recordExecution(context, { phase: "tool_call", toolUseId: block.id, toolName: block.name, inputHash: executionHash(block.input) });
+  const returned = await runOneToolBlockImpl(block, context, options);
+  const unchanged = returned.persistedResult?.content === returned.execution.result.content
+    && returned.persistedResult?.isError === returned.execution.result.isError
+    && returned.persistedResult?.executionOutcome === returned.execution.result.executionOutcome;
+  if (!returned.toolDispatched) await recordExecution(context, {
+    phase: "tool_approval", toolUseId: block.id, toolName: block.name, decision: "not_dispatched",
+  });
+  await recordExecution(context, {
+    phase: "tool_settled", toolUseId: block.id, toolName: block.name,
+    status: returned.toolDispatched ? returned.persistedResult && returned.persistedResult.executionOutcome !== "unknown" ? "settled" : "unknown" : "not_dispatched",
+    durationMs: Date.now() - startedAt,
+    ...(!unchanged ? { result: returned.execution.result } : {}),
+  });
+  return returned;
+}
+
+async function runOneToolBlockImpl(
+  block: ToolUseBlock,
+  context: ToolContext,
+  options: RunToolsOptions,
+  preOutcome?: Awaited<ReturnType<typeof runPreToolUseHooks>>,
+): Promise<RunOneToolReturn> {
   await requirePlatformScope();
   let toolDispatched = false;
+  let startRecorded = false;
+  let persistedResult: ToolResult | undefined;
   let toolInput = (block.input as Record<string, unknown>) ?? {};
   if (options.advertisedToolNames && !options.rhinoFastLane && !options.advertisedToolNames.has(block.name)) {
     return { execution: { toolUseId: block.id, toolName: block.name, toolInput, result: {
@@ -442,7 +491,7 @@ async function runOneToolBlock(
     // Mirrors source's order in
     //   claude-code-source-code/src/services/tools/toolHooks.ts:runPreToolUseHooks
     // which is called from `runToolWithPermissions` BEFORE `checkPermission`.
-    const preOutcome = await runPreToolUseHooks({
+    preOutcome ??= await runPreToolUseHooks({
       toolName: block.name,
       toolInput,
       toolUseId: block.id,
@@ -463,6 +512,10 @@ async function runOneToolBlock(
 
     const liveMode = context.getPermissionMode?.() as PermissionMode | undefined;
     const effectiveMode = liveMode ?? options.permissionMode;
+    const assertReviewMode = () => {
+      context.abortSignal?.throwIfAborted();
+      if (context.getPermissionMode?.() !== liveMode) throw new PermissionModeChanged();
+    };
 
     if (block.name === "Mail") {
       const validationError = validateMailInput(toolInput);
@@ -725,10 +778,11 @@ async function runOneToolBlock(
     if (effectiveMode === "auto") {
       setToolStatus(block.id, "classifier");
     }
-    const toolManifest = effectiveMode === "auto" && shouldUseJevToolClassifier(tool)
+    const classifyTool = effectiveMode === "auto" && !isPrivatePresentationReview(block.name, toolInput) && shouldUseJevToolClassifier(tool);
+    const toolManifest = classifyTool
       ? contextToolManifest(context)
       : undefined;
-    const toolJevDecision = effectiveMode === "auto" && !jevDecision && block.name !== "RhinoAction" && block.name !== "RhinoSequence" && !options.rhinoFastLane && shouldUseJevToolClassifier(tool)
+    const toolJevDecision = classifyTool && !jevDecision && block.name !== "RhinoAction" && block.name !== "RhinoSequence" && !options.rhinoFastLane
       ? await decideToolUseWithJev(
           block.name,
           toolInput,
@@ -871,7 +925,7 @@ async function runOneToolBlock(
       !computerRequiresFreshConfirmation &&
       !rhinoRequiresFreshConfirmation &&
       !mailRequiresFreshConfirmation &&
-      !(block.name === "Mail" && permission.behavior === "deny") &&
+      permission.behavior !== "deny" &&
       !browserSearchRequiresFreshConfirmation
     ) {
       permission = {
@@ -887,6 +941,13 @@ async function runOneToolBlock(
       };
     }
 
+    const pluginRule = pluginApprovalRule(block.name, toolInput);
+    if (pluginRule && permission.behavior !== "deny") {
+      const reason = `${pluginRule.pluginId}: ${pluginRule.reason}`;
+      permission = { ...permission, behavior: pluginRule.behavior, reason,
+        request: { ...permission.request, requiresHumanReview: true, risk: [permission.request.risk, reason].filter(Boolean).join(" · ") } };
+    }
+    assertReviewMode();
     let permissionTrace = permission.behavior === "allow"
       ? effectiveMode === "full" ? "full_access" : "auto_allowed"
       : permission.behavior;
@@ -931,7 +992,13 @@ async function runOneToolBlock(
         // UI can show "Waiting for permission…" on it (not just the prompt).
         setToolStatus(block.id, "waiting-permission");
         decision = options.onPermissionRequest
-          ? await options.onPermissionRequest(permission.request)
+          ? await (async () => {
+              await recordExecution(context, { phase: "tool_approval", toolUseId: block.id, toolName: block.name, decision: "requested" });
+              assertReviewMode();
+              const answer = await options.onPermissionRequest!(permission.request);
+              await recordExecution(context, { phase: "tool_approval", toolUseId: block.id, toolName: block.name, decision: answer });
+              return answer;
+            })()
           : "deny";
       }
 
@@ -954,9 +1021,10 @@ async function runOneToolBlock(
         };
       }
 
+      assertReviewMode();
       permissionTrace = decision;
 
-      if (decision === "allow_always") {
+      if (decision === "allow_always" && !pluginRule) {
         const allowRules = options.sessionPermissionRules?.allow;
         if (allowRules && !allowRules.includes(permission.request.ruleHint)) {
           allowRules.push(permission.request.ruleHint);
@@ -1033,7 +1101,9 @@ async function runOneToolBlock(
       block.name === "MarkdownToPdf" ||
       block.name === "WordToPdf" ||
       block.name === "PdfToWord" ||
-      block.name === "PdfToMarkdown";
+      block.name === "PdfToMarkdown" ||
+      block.name === "ComposePowerPoint" ||
+      block.name === "ReviewPowerPoint";
     if (
       context.messageId &&
       (block.name === "Write" ||
@@ -1067,37 +1137,68 @@ async function runOneToolBlock(
       };
     }
 
-    // A user can close one mailbox power while this call waits on a model or
-    // foreground decision. Re-read the user-owned switch at dispatch time.
-    if (block.name === "Mail" && !(await isMailPowerEnabled(toolInput.account, toolInput.operation))) {
-      const account = typeof toolInput.account === "string" ? toolInput.account : "unknown";
-      const power = mailPowerForOperation(toolInput.operation) ?? "unknown";
-      const result: ToolResult = {
-        content: `Mail ${account}.${power} is closed in /powersetting. Nothing was dispatched.`,
-        isError: true,
-      };
-      return { execution: { toolUseId: block.id, toolName: block.name, toolInput, result }, ...(surfacedRequest ? { permissionRequest: surfacedRequest } : {}) };
-    }
-
-    if (block.name === "Mail" && toolInput.operation === "send" && !reserveMailSendAttempt(context.sessionId, context.messageId, toolInput)) {
-      const result: ToolResult = {
-        content: "Mail.send was already attempted for this user turn and identical payload. It was not sent again. Check the earlier receipt or mailbox before asking the user for a new send request.",
-        isError: true,
-      };
-      return { execution: { toolUseId: block.id, toolName: block.name, toolInput, result }, ...(surfacedRequest ? { permissionRequest: surfacedRequest } : {}) };
-    }
-
     // A confirmation can remain open while logout/reset/disable revokes login.
     // Recheck immediately before dispatch, including custom and local tools.
     await requirePlatformScope(0);
     await assertApplicationProtection(block.name, toolInput, context);
+    const unresolved = !tool.isReadOnly() && context.findUnresolvedExecutions
+      ? await context.findUnresolvedExecutions(block.name, executionHash(toolInput)) : [];
+    if (unresolved.length) {
+      assertReviewMode();
+      const request: PermissionRequest = {
+        toolName: block.name, input: toolInput, requiresHumanReview: true,
+        summary: `Review interrupted ${block.name} before repeating`,
+        risk: "An earlier identical operation has an unknown outcome and may already have changed files, sent a message, or charged an account. Inspect the target or receipt first. Approve only after deciding another execution is safe.",
+        ruleHint: "recovery:human-review",
+      };
+      const answer = !options.shouldAvoidPermissionPrompts && options.onPermissionRequest
+        ? await options.onPermissionRequest(request) : "deny";
+      if (answer !== "deny") assertReviewMode();
+      await recordExecution(context, { phase: "tool_approval", toolUseId: block.id, toolName: block.name,
+        decision: answer === "allow_once" || answer === "allow_always" ? "allow_once" : "deny",
+        ...(answer === "allow_once" || answer === "allow_always" ? { reviewedExecutionKeys: unresolved.map(item => item.key) } : {}) });
+      if (answer !== "allow_once" && answer !== "allow_always") return {
+        execution: { toolUseId: block.id, toolName: block.name, toolInput,
+          result: { content: "Blocked automatic repetition: an earlier identical operation has an unknown outcome. No new operation was dispatched. Inspect the target state or receipt and obtain foreground human review before retrying.", isError: true } },
+        permissionRequest: request,
+      };
+    }
+    context.abortSignal?.throwIfAborted();
+    if (findContextTool(context, block.name) !== dispatchTool) throw new Error("The tool changed while interrupted execution was being reviewed; nothing was dispatched.");
+    await requirePlatformScope(0);
+    await assertApplicationProtection(block.name, toolInput, context);
+    const currentPluginRule = pluginApprovalRule(block.name, toolInput);
+    if (currentPluginRule && (currentPluginRule.behavior === "deny" || !pluginRule ||
+        currentPluginRule.pluginId !== pluginRule.pluginId || currentPluginRule.reason !== pluginRule.reason)) {
+      const result: ToolResult = { isError: true, content: `Plugin approval policy changed. Review the action again: ${currentPluginRule.reason}` };
+      return { execution: { toolUseId: block.id, toolName: block.name, toolInput, result } };
+    }
+    const blockedReason = await checkDispatchGuard(block.name, toolInput, context);
+    if (blockedReason) {
+      const result: ToolResult = { content: blockedReason, isError: true };
+      return { execution: { toolUseId: block.id, toolName: block.name, toolInput, result }, ...(surfacedRequest ? { permissionRequest: surfacedRequest } : {}) };
+    }
+    assertReviewMode();
+    await recordExecution(context, { phase: "tool_approval", toolUseId: block.id, toolName: block.name, decision: permissionTrace });
+    if (context.recordExecutionEvent) {
+      await recordExecution(context, { phase: "tool_start", toolUseId: block.id, toolName: block.name, inputHash: executionHash(toolInput) });
+      startRecorded = true;
+    }
+    assertReviewMode();
     setToolStatus(block.id, "running");
     toolDispatched = true;
-    const rawResult = await dispatchTool.call(toolInput, callContext);
+    const nativeStartedAt = Date.now();
+    const nativeResult = await measureStage("toolsMs", () => dispatchTool.call(toolInput, callContext));
+    const rawResult: ToolResult = !tool.isReadOnly() && context.abortSignal?.aborted
+      ? { ...nativeResult, executionOutcome: "unknown" } : nativeResult;
     let result: ToolResult = {
       ...rawResult,
       content: truncateToolResult(rawResult.content, tool.maxResultSizeChars),
     };
+    // Commit the real result before hooks or any other tool can wait/crash.
+    await recordExecution(context, { phase: "tool_result", toolUseId: block.id, toolName: block.name,
+      status: result.executionOutcome === "unknown" ? "unknown" : "settled", durationMs: Date.now() - nativeStartedAt, result });
+    persistedResult = result;
 
     if (jevDecision?.configured) {
       result = {
@@ -1181,10 +1282,17 @@ async function runOneToolBlock(
       execution: { toolUseId: block.id, toolName: block.name, toolInput, result },
       ...(surfacedRequest ? { permissionRequest: surfacedRequest } : {}),
       rawResult,
+      persistedResult,
       rhinoJevDecision,
       toolDispatched,
     };
   } catch (error: unknown) {
+    if (error instanceof PermissionModeChanged && !toolDispatched && !context.abortSignal?.aborted) {
+      if (block.name === "BrowserSearch") revokeBrowserSearchExecution(block.id, context.sessionId);
+      if (startRecorded) await recordExecution(context, { phase: "tool_settled", toolUseId: block.id, toolName: block.name, status: "not_dispatched" });
+      // Re-run the central review with the same input, without repeating hooks or native work.
+      return runOneToolBlockImpl(block, context, options, preOutcome);
+    }
     const errorMessage = error instanceof Error
       ? (error.stack ?? error.message)
       : String(error);
@@ -1195,6 +1303,7 @@ async function runOneToolBlock(
     return {
       execution: { toolUseId: block.id, toolName: block.name, toolInput, result },
       toolDispatched,
+      persistedResult,
     };
   }
 }
@@ -1295,7 +1404,24 @@ export async function* query(
   let discovery = params.toolDiscovery;
   let discoveryInitialized = false;
   await requirePlatformScope(0);
-  const maxTurns = params.maxTurns ?? MAX_TOOL_TURNS;
+  const executionContext: ToolContext = { ...params.toolContext, executionScope: {
+    turnId: params.toolContext.executionScope && params.toolContext.executionScope.agentSessionId === params.toolContext.sessionId
+      ? params.toolContext.executionScope.turnId : randomUUID(), step: 0, agentSessionId: params.toolContext.sessionId,
+  } };
+  const queryStartedAt = Date.now();
+  let executionStatus: string = "interrupted";
+  let activeRequestStartedAt: number | undefined;
+  let activePlatformReceipt: { current?: PlatformCallReceipt } = {};
+  const finish = (reason: LoopTerminationReason) => { executionStatus = reason; return reason; };
+  await recordExecution(executionContext, { phase: "turn_start", model: params.model });
+  // Keep the same history and execution scope across tool calls until the model finishes.
+  const maxTurns = params.maxTurns ?? Infinity;
+  const presentationDefects = new Map<string, string>();
+  const pendingPresentations = new Set<string>();
+  let wrotePresentation = false;
+  let reviewingPresentation = params.toolContext.scopedTools !== undefined || mentionsPresentation(params.messages);
+  let expansionTool: ExpansionTool | undefined =
+    !params.toolContext.scopedTools && isPresentationExpansion(params.directUserTurnText) ? "InspectPowerPoint" : undefined;
   let state: LoopState = {
     messages: [...params.messages],
     turnCount: 0,
@@ -1313,6 +1439,35 @@ export async function* query(
   let lastCallSystemPromptTokens = params.initialSystemPromptTokens;
   let lastCallToolDefinitionTokens = params.initialToolDefinitionTokens;
   const usageSnapshot = () => ({ lastCallUsage, lastCallUsageAnchorIndex, lastCallSystemPromptTokens, lastCallToolDefinitionTokens });
+  async function* dispatchTools(blocks: ContentBlock[], advertisedToolNames?: ReadonlySet<string>): AsyncGenerator<AgenticLoopEvent, ToolExecutionResult[]> {
+    for (const block of blocks) {
+      if (block.type === "tool_use") yield { type: "tool_use_ready", id: block.id, name: block.name, input: block.input };
+    }
+    const { toolResultsMessage, executions, permissionRequests } = await runTools(blocks,
+      { ...executionContext, abortSignal: params.abortSignal, discoverTools: discovery?.discover.bind(discovery) }, {
+        advertisedToolNames,
+        permissionMode: params.permissionMode,
+        permissionSettings: params.permissionSettings,
+        sessionPermissionRules: params.sessionPermissionRules,
+        onPermissionRequest: params.onPermissionRequest,
+        shouldAvoidPermissionPrompts: params.shouldAvoidPermissionPrompts,
+        conversationMessages: state.messages,
+        directUserTurnText: params.directUserTurnText,
+        model: params.model,
+      });
+    for (const request of permissionRequests) yield { type: "permission_request", request };
+    reviewingPresentation ||= mentionsPresentation(blocks) || mentionsPresentation(toolResultsMessage.content);
+    wrotePresentation ||= executions.some(execution => !execution.result.isError &&
+      findContextTool(executionContext, execution.toolName)?.isReadOnly() === false &&
+      mentionsPresentation([execution.toolInput, execution.result.content]));
+    if (executions.some(execution => !execution.result.isError)) maxOutputTokensRecoveryCount = 0;
+    for (const execution of executions) {
+      yield { type: "tool_use_done", id: execution.toolUseId, name: execution.toolName, input: execution.toolInput, result: execution.result };
+    }
+    state = { ...state, messages: [...state.messages, toolResultsMessage] };
+    yield { type: "tool_result_message", message: toolResultsMessage, executionScope: { ...executionContext.executionScope! } };
+    return executions;
+  }
   const invalidateUsageAnchor = () => {
     lastCallUsage = { input_tokens: 0, output_tokens: 0 };
     lastCallUsageAnchorIndex = -1;
@@ -1334,6 +1489,7 @@ export async function* query(
   //   long → compact" would loop forever burning API calls.
   let maxOutputTokensOverride: number | undefined = undefined;
   let maxOutputTokensRecoveryCount = 0;
+  let actAfterThinkingLimit = false;
   let hasAttemptedReactiveCompact = false;
   let consecutiveProactiveCompactFailures = 0;
   let skipInitialProactiveCompaction = params.initialCompactionFailed === true;
@@ -1351,7 +1507,7 @@ export async function* query(
   while (state.turnCount < maxTurns) {
     if (params.abortSignal?.aborted) {
       const abortedState = { ...state, aborted: true };
-      yield { type: "turn_complete", reason: "aborted", turnCount: state.turnCount };
+      yield { type: "turn_complete", reason: finish("aborted"), turnCount: state.turnCount };
       return { state: abortedState, usage: totalUsage, ...usageSnapshot(), reason: "aborted" };
     }
 
@@ -1368,7 +1524,7 @@ export async function* query(
       } catch (error) {
         const reason = params.abortSignal?.aborted ? "aborted" : "model_error";
         if (reason !== "aborted") yield { type: "error", error: error instanceof Error ? error : new Error(String(error)) };
-        yield { type: "turn_complete", reason, turnCount: state.turnCount };
+        yield { type: "turn_complete", reason: finish(reason), turnCount: state.turnCount };
         return { state, usage: totalUsage, ...usageSnapshot(), reason };
       }
     }
@@ -1382,14 +1538,29 @@ export async function* query(
       if (!discovery && available.some(tool => tool.name === TOOL_SEARCH_NAME)) discovery = new ToolDiscovery(availableTools);
       discovery?.restore(params.messages, available);
     }
-    const currentTools = discovery ? discovery.getVisibleTools(available) : available;
+    const visible = discovery?.getVisibleTools(available, reviewingPresentation) ?? available;
+    const menu: ReturnType<typeof presentationToolMenu<Anthropic.Tool>> = presentationToolMenu(visible, reviewingPresentation, expansionTool,
+      (params.toolContext.getPermissionMode?.() ?? params.permissionMode) === "plan");
+    expansionTool = menu.expansionTool;
+    const currentTools = menu.tools ?? [];
+    const expansionPrompt = expansionTool === "InspectPowerPoint"
+      ? "Inspect the source deck with InspectPowerPoint now. Without a path the tool discovers decks in the workspace. If this route cannot meet the request, briefly explain what is missing."
+      : expansionTool === "ComposePowerPoint"
+        ? "Use the inspected source path and SHA to extend the matching deck with ComposePowerPoint. Group the new slides in one compact call when they fit. If the source or supported layouts cannot meet the request, briefly explain the limitation."
+        : undefined;
+    const systemPrompt = presentationDefects.size || expansionPrompt ? [
+      params.systemPrompt,
+      expansionPrompt,
+      ...(presentationDefects.size ? ["The final PowerPoint review found blocking defects. Fix the reported pages in the linked presentation, " +
+      "then deliver the corrected revision. Include output_path in a final review if the user requested an exported PDF."] : []),
+    ].filter(Boolean).join("\n\n") : params.systemPrompt;
     // Token budget check and recovery before every API call.
     let estimatedTokens = tokenCountWithEstimation(state.messages, {
       usage: lastCallUsage,
       usageAnchorIndex: lastCallUsageAnchorIndex,
       usageSystemPromptTokens: lastCallSystemPromptTokens,
       usageToolDefinitionTokens: lastCallToolDefinitionTokens,
-      systemPrompt: params.systemPrompt,
+      systemPrompt,
       toolDefinitions: currentTools,
     });
     let warningState = calculateTokenWarningState(
@@ -1412,7 +1583,7 @@ export async function* query(
       try {
         const compactResult = await compactMessages(state.messages, undefined, {
           signal: params.abortSignal,
-          systemPrompt: params.systemPrompt,
+          systemPrompt,
           toolDefinitions: currentTools,
           model: params.model,
           contextWindow: activeContextWindow,
@@ -1429,7 +1600,7 @@ export async function* query(
             trigger: "auto",
           };
           estimatedTokens = tokenCountWithEstimation(state.messages, {
-            systemPrompt: params.systemPrompt,
+            systemPrompt,
             toolDefinitions: currentTools,
           });
           warningState = calculateTokenWarningState(
@@ -1473,16 +1644,24 @@ export async function* query(
           `${failureDetail} Run /compact with a focus instruction, or /clear to start fresh.`,
         ),
       };
-      yield { type: "turn_complete", reason: "blocking_limit", turnCount: nextTurnCount };
+      yield { type: "turn_complete", reason: finish("blocking_limit"), turnCount: nextTurnCount };
       return { state: { ...state, turnCount: nextTurnCount }, usage: totalUsage, ...usageSnapshot(), reason: "blocking_limit" };
     }
 
     await requirePlatformScope(0);
+    executionContext.executionScope = { ...executionContext.executionScope!, requestId: randomUUID(), step: nextTurnCount };
+    activeRequestStartedAt = Date.now();
+    activePlatformReceipt = {};
+    if (executionContext.recordExecutionEvent) await recordExecution(executionContext, { phase: "request_start", model: params.model,
+      contextHash: executionHash(state.messages), systemHash: executionHash(systemPrompt), toolsHash: executionHash(currentTools), messageCount: state.messages.length });
     const stream = streamMessage({
+      platformRequestId: executionContext.executionScope.requestId,
+      onPlatformReceipt: receipt => { activePlatformReceipt.current = receipt; },
+      ...(actAfterThinkingLimit && canAdaptThinkingAfterLimit() ? { thinking: { type: "disabled" as const } } : {}),
       messages: [...state.messages],
       cwd: params.toolContext.cwd,
       model: params.model,
-      system: params.systemPrompt,
+      system: systemPrompt,
       tools: currentTools && currentTools.length > 0 ? currentTools : undefined,
       signal: params.abortSignal,
       // Stage 27: silent 64K escalation override (undefined → default cap).
@@ -1490,7 +1669,9 @@ export async function* query(
       querySource: params.querySource,
     });
 
+    actAfterThinkingLimit = false;
     let assistantContent: ContentBlock[] = [];
+    let discardedToolCalls = false;
     let stopReason = "";
     // Stage 27: capture a surfaced stream error so the outer scope can decide
     // on a recovery path (reactive compact) instead of failing inline.
@@ -1501,7 +1682,7 @@ export async function* query(
       if (done) {
         const streamResult = value;
         if (!streamResult) {
-          yield { type: "turn_complete", reason: "model_error", turnCount: nextTurnCount };
+          yield { type: "turn_complete", reason: finish("model_error"), turnCount: nextTurnCount };
           return {
             state: { ...state, turnCount: nextTurnCount },
             usage: totalUsage,
@@ -1513,7 +1694,7 @@ export async function* query(
         lastCallUsage = { ...streamResult.usage };
         // The output is not covered by a history index until it is committed.
         lastCallUsageAnchorIndex = -1;
-        lastCallSystemPromptTokens = params.systemPrompt ? estimateSystemPromptTokens(params.systemPrompt) : 0;
+        lastCallSystemPromptTokens = systemPrompt ? estimateSystemPromptTokens(systemPrompt) : 0;
         lastCallToolDefinitionTokens = estimateToolDefinitionTokens(currentTools);
         totalUsage.input_tokens += streamResult.usage.input_tokens;
         totalUsage.output_tokens += streamResult.usage.output_tokens;
@@ -1522,6 +1703,7 @@ export async function* query(
         totalUsage.cache_read_input_tokens =
           (totalUsage.cache_read_input_tokens ?? 0) + (streamResult.usage.cache_read_input_tokens ?? 0);
         assistantContent = streamResult.assistantMessage.content as ContentBlock[];
+        discardedToolCalls = streamResult.discardedToolCalls === true;
         stopReason = streamResult.stopReason;
         break;
       }
@@ -1560,6 +1742,24 @@ export async function* query(
       if (streamError) break;
     }
 
+    const failure = streamError?.error;
+    const platformError = failure instanceof PlatformServiceError ? failure : undefined;
+    const apiError = failure?.cause instanceof APIError ? failure.cause : failure instanceof APIError ? failure : undefined;
+    const streamProtocolError = failure?.cause instanceof DeepSeekStreamError ? failure.cause : undefined;
+    const failureCode = platformError?.code ?? streamProtocolError?.code;
+    const httpStatus = platformError?.status ?? apiError?.status;
+    await recordExecution(executionContext, { phase: "request_end", model: params.model,
+      status: params.abortSignal?.aborted ? "aborted" : streamError ? "error" : stopReason === "max_tokens" ? "output_limit" : "response_complete",
+      billingStatus: activePlatformReceipt.current?.authoritative ? activePlatformReceipt.current.status : "unverified",
+      ...(activePlatformReceipt.current ? { platformReceipt: activePlatformReceipt.current } : {}),
+      durationMs: Date.now() - activeRequestStartedAt,
+      ...(failure ? { requestError: {
+        source: platformError ? "gateway" : apiError || streamProtocolError ? "provider" : "unknown",
+        ...(failureCode && /^[A-Z][A-Z0-9_]{0,79}$/.test(failureCode) ? { code: failureCode } : {}),
+        ...(typeof httpStatus === "number" && Number.isInteger(httpStatus) && httpStatus >= 400 && httpStatus <= 599 ? { httpStatus } : {}),
+      } } : { usage: { ...lastCallUsage } }) });
+    activeRequestStartedAt = undefined;
+
     // ─── Stage 27: stream error handling (reactive compact) ──────────
     if (params.abortSignal?.aborted) continue;
     if (streamError) {
@@ -1574,7 +1774,7 @@ export async function* query(
         try {
           const compactResult = await compactMessages(state.messages, undefined, {
             signal: params.abortSignal,
-            systemPrompt: params.systemPrompt,
+            systemPrompt,
             toolDefinitions: currentTools,
             model: params.model,
             contextWindow: activeContextWindow,
@@ -1605,7 +1805,7 @@ export async function* query(
 
       if (params.abortSignal?.aborted) continue;
       yield { type: "error", error: streamError.error };
-      yield { type: "turn_complete", reason: "model_error", turnCount: nextTurnCount };
+      yield { type: "turn_complete", reason: finish("model_error"), turnCount: nextTurnCount };
       return {
         state: { ...state, turnCount: nextTurnCount },
         usage: totalUsage,
@@ -1616,74 +1816,114 @@ export async function* query(
 
     // ─── Stage 27: max_output_tokens two-phase recovery ──────────────
     if (stopReason === "max_tokens") {
-      // Phase 1 — silent escalation: retry the SAME request at 64K without
-      // touching the message history only when that can raise the real cap.
-      // Official requests are clamped to their route limit; repeating one
-      // with an equal (or smaller) cap just bills the same truncated work.
-      let canEscalate = true;
-      if (maxOutputTokensOverride === undefined && params.model.startsWith(officialModelPrefix)) {
-        try {
-          const profile = await resolveProfile(params.model, params.toolContext.cwd);
-          if (profile.platformService) {
-            const routeCap = profile.maxTokens ?? DEFAULT_MAX_TOKENS;
-            const currentCap = Math.min(routeCap, maxOutputTokensOverride ?? routeCap);
-            canEscalate = Math.min(routeCap, ESCALATED_MAX_TOKENS) > currentCap;
-          }
-        } catch {
-          // An unavailable official binding cannot establish a higher cap.
-          // Keep the partial response and use the normal continuation path.
-          canEscalate = false;
+      expansionTool = undefined;
+      // An explicit profile cap is already used on the first request. A cut-off tool
+      // turn needs a smaller operation, even when a higher text budget is available.
+      const thinkingOnly = !discardedToolCalls && Boolean(currentTools?.length) && assistantContent.length > 0 &&
+        assistantContent.every(block => block.type === "thinking" && block.reasoningProvider === "deepseek");
+      actAfterThinkingLimit = thinkingOnly && canAdaptThinkingAfterLimit();
+      if (!actAfterThinkingLimit && !discardedToolCalls && maxOutputTokensOverride === undefined && maxOutputTokensRecoveryCount === 0) {
+        const profile = await resolveProfile(params.model, params.toolContext.cwd).catch(() => undefined);
+        if (profile && !profile.platformService && profile.maxTokens === undefined) {
+          maxOutputTokensOverride = ESCALATED_MAX_TOKENS;
+          yield { type: "stream_restart", reason: "max_tokens_escalation" };
+          continue;
         }
       }
-      if (maxOutputTokensOverride === undefined && canEscalate) {
-        maxOutputTokensOverride = ESCALATED_MAX_TOKENS;
-        yield { type: "stream_restart", reason: "max_tokens_escalation" };
-        continue; // turnCount unchanged — same turn, higher cap
-      }
 
-      // Phase 2 — multi-turn continuation: commit the (truncated) assistant
-      // output, then inject a recovery prompt asking the model to resume.
-      if (maxOutputTokensRecoveryCount < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT) {
-        const truncatedAssistant: MessageParam = {
-          role: "assistant",
-          content: assistantContent as any,
-        };
-        state = {
-          messages: [...state.messages, truncatedAssistant],
-          turnCount: nextTurnCount,
-          aborted: false,
-        };
+      if (discardedToolCalls) yield { type: "stream_restart", reason: "output_limit_continuation" };
+      state = { ...state, turnCount: nextTurnCount };
+      if (assistantContent.length) {
+        const partial: MessageParam = { role: "assistant", content: assistantContent as any };
+        state = { ...state, messages: [...state.messages, partial] };
         lastCallUsageAnchorIndex = state.messages.length - 1;
-        yield { type: "assistant_message", message: truncatedAssistant };
-        yield {
-          type: "turn_usage",
-          turnUsage: { ...lastCallUsage },
-          cumulativeUsage: { ...totalUsage },
-          turnCount: state.turnCount,
-        };
-
-        const recoveryMessage: MessageParam = {
-          role: "user",
-          content: MAX_OUTPUT_TOKENS_RECOVERY_PROMPT,
-        };
-        state = {
-          messages: [...state.messages, recoveryMessage],
-          turnCount: state.turnCount,
-          aborted: false,
-        };
-        yield { type: "tool_result_message", message: recoveryMessage };
-
-        maxOutputTokensRecoveryCount++;
-        maxOutputTokensOverride = undefined; // let next attempt re-escalate
-        continue;
+        yield { type: "assistant_message", message: partial };
       }
-      // Recovery exhausted — fall through and treat the partial output as a
-      // normal completed turn.
+      yield { type: "turn_usage", turnUsage: { ...lastCallUsage }, cumulativeUsage: { ...totalUsage }, turnCount: nextTurnCount };
+      if (maxOutputTokensRecoveryCount >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT) {
+        yield { type: "error", error: new Error("模型连续达到单次输出上限，自动分段续作仍未完成。已保留成功执行的操作和工作稿。") };
+        yield { type: "turn_complete", reason: finish("output_limit"), turnCount: nextTurnCount };
+        return { state, usage: totalUsage, ...usageSnapshot(), reason: "output_limit" };
+      }
+      const recoveryMessage: MessageParam = {
+        role: "user",
+        content: thinkingOnly
+          ? "Output token limit hit during reasoning before any action. Use the previous reasoning and confirmed results to take the next concrete step now. Keep the next tool arguments compact."
+          : discardedToolCalls ? TRUNCATED_TOOL_RECOVERY_PROMPT : MAX_OUTPUT_TOKENS_RECOVERY_PROMPT,
+      };
+      state = { ...state, messages: [...state.messages, recoveryMessage] };
+      yield { type: "tool_result_message", message: recoveryMessage };
+      maxOutputTokensRecoveryCount++;
+      maxOutputTokensOverride = undefined;
+      continue;
     }
 
     // Reset the escalation override before a normal (non-truncated) turn so
     // the next turn starts from the default cap.
     maxOutputTokensOverride = undefined;
+
+    const isDelivery = ["end_turn", "stop_sequence", "completed"].includes(stopReason);
+    if (expansionTool) {
+      const requested = assistantContent.filter(block => block.type === "tool_use");
+      if (stopReason !== "tool_use" || requested.length !== 1 || requested[0]!.name !== expansionTool) {
+        // The compact workflow did not apply. Discard its unexecuted proposal and let the normal
+        // model continue with all authorized tools, without recording a premature final delivery.
+        expansionTool = undefined;
+        state = { ...state, turnCount: nextTurnCount };
+        yield { type: "stream_restart", reason: "presentation_expansion_fallback" };
+        yield { type: "turn_usage", turnUsage: { ...lastCallUsage }, cumulativeUsage: { ...totalUsage }, turnCount: nextTurnCount };
+        continue;
+      }
+    }
+    let automaticReview = false;
+    if (isDelivery) {
+      const text = extractLastAssistantText(assistantContent) ?? "";
+      const verify = () => unverifiedPresentationLinks(text, params.toolContext.cwd, queryStartedAt, pendingPresentations, wrotePresentation, params.abortSignal);
+      try {
+        const missing = await verify();
+        if (missing.length) {
+          yield { type: "stream_restart", reason: "presentation_review" };
+          automaticReview = true;
+          state = { ...state, turnCount: nextTurnCount };
+          if (!available.some(tool => tool.name === "ReviewPowerPoint")) throw new Error("当前工具范围无法执行 ReviewPowerPoint。");
+          const calls: ToolUseBlock[] = [];
+          for (const deck of missing) {
+            const priorDefect = presentationDefects.get(JSON.stringify([deck.source, deck.version]));
+            if (priorDefect) throw new Error(priorDefect);
+            pendingPresentations.add(deck.source);
+            calls.push({ type: "tool_use", name: "ReviewPowerPoint", id: randomUUID(), input: { source_path: deck.source, phase: "final" } });
+          }
+          // Withhold the proposed delivery while the normal permission, journal and tool pipeline runs.
+          const reviewMessage: MessageParam = { role: "assistant", content: calls };
+          state = { ...state, messages: [...state.messages, reviewMessage] };
+          yield { type: "assistant_message", message: reviewMessage, executionScope: { ...executionContext.executionScope! } };
+          for (const block of calls) yield { type: "tool_use_start", id: block.id, name: block.name };
+          const results = yield* dispatchTools(calls);
+          params.abortSignal?.throwIfAborted();
+          let needsRepair = false;
+          for (const [index, execution] of results.entries()) {
+            if (!execution.result.isError) continue;
+            const deck = missing[index]!;
+            const detail = typeof execution.result.content === "string" ? execution.result.content : "请查看工具执行记录。";
+            const issue = path.basename(deck.source) + "\n" + detail.slice(0, 2500);
+            if (!execution.result.presentationNeedsRepair) throw new Error(issue);
+            presentationDefects.set(JSON.stringify([deck.source, deck.version]), issue);
+            needsRepair = true;
+          }
+          if (needsRepair) continue;
+          const unverified = await verify();
+          if (unverified.length) throw new Error("尚未取得当前文件版本的核查结果：" + unverified.map(deck => path.basename(deck.source)).join("、"));
+        }
+        params.abortSignal?.throwIfAborted();
+      } catch (error) {
+        const reason = params.abortSignal?.aborted ? "aborted" : "delivery_review_failed";
+        state = { ...state, turnCount: nextTurnCount, aborted: reason === "aborted" };
+        if (!automaticReview) yield { type: "stream_restart", reason: "presentation_review" };
+        if (reason !== "aborted") yield { type: "error", error: new Error("PowerPoint 交付前全稿核查未通过，已保留工作稿。\n" + (error instanceof Error ? error.message : String(error))) };
+        yield { type: "turn_complete", reason: finish(reason), turnCount: nextTurnCount };
+        return { state, usage: totalUsage, ...usageSnapshot(), reason };
+      }
+    }
 
     const assistantMessage: MessageParam = {
       role: "assistant",
@@ -1695,8 +1935,9 @@ export async function* query(
       turnCount: nextTurnCount,
       aborted: false,
     };
-    lastCallUsageAnchorIndex = state.messages.length - 1;
-    yield { type: "assistant_message", message: assistantMessage };
+    // Synthetic review messages were never part of this model request's token count.
+    if (!automaticReview) lastCallUsageAnchorIndex = state.messages.length - 1;
+    yield { type: "assistant_message", message: assistantMessage, executionScope: { ...executionContext.executionScope! } };
     // Per-turn usage event — let downstream consumers (notably
     // runChildAgent → subAgentProgressStore) update live counters
     // without having to wait for the loop's final return value.
@@ -1754,59 +1995,18 @@ export async function* query(
         }
       }
 
-      yield { type: "turn_complete", reason: "completed", turnCount: state.turnCount };
-      return { state, usage: totalUsage, ...usageSnapshot(), reason: "completed" };
+      yield { type: "turn_complete", reason: finish("completed"), turnCount: state.turnCount };
+      const deliveredText = isDelivery
+        ? extractLastAssistantText(assistantContent) ?? "" : undefined;
+      return { state, usage: totalUsage, ...usageSnapshot(), reason: "completed", ...(deliveredText !== undefined ? { deliveredText } : {}) };
     }
 
-    // A streamed tool name is only a draft. Expose dispatch readiness only
-    // after the entire model turn has passed the completion/parser checks.
-    for (const block of assistantContent) {
-      if (block.type === "tool_use") yield { type: "tool_use_ready", id: block.id, name: block.name, input: block.input };
-    }
-    const { toolResultsMessage, executions, permissionRequests } = await runTools(
-      assistantContent,
-      {
-        ...params.toolContext,
-        abortSignal: params.abortSignal,
-        // A restricted child cannot inherit a parent's wider discovery callback.
-        discoverTools: discovery?.discover.bind(discovery),
-      },
-      {
-        permissionMode: params.permissionMode,
-        permissionSettings: params.permissionSettings,
-        sessionPermissionRules: params.sessionPermissionRules,
-        onPermissionRequest: params.onPermissionRequest,
-        shouldAvoidPermissionPrompts: params.shouldAvoidPermissionPrompts,
-        conversationMessages: state.messages,
-        directUserTurnText: params.directUserTurnText,
-        model: params.model,
-        ...(discovery || params.getTools || params.tools ? { advertisedToolNames: new Set(currentTools.map((tool) => tool.name)) } : {}),
-      },
-    );
-
-    for (const request of permissionRequests) {
-      yield { type: "permission_request", request };
-    }
-
-    for (const execution of executions) {
-      yield {
-        type: "tool_use_done",
-        id: execution.toolUseId,
-        name: execution.toolName,
-        input: execution.toolInput,
-        result: execution.result,
-      };
-    }
-
-    state = {
-      messages: [...state.messages, toolResultsMessage],
-      turnCount: state.turnCount,
-      aborted: false,
-    };
-    yield { type: "tool_result_message", message: toolResultsMessage };
+    const executed = yield* dispatchTools(assistantContent, params.getTools || params.tools || discovery ? new Set(currentTools.map(tool => tool.name)) : undefined);
+    expansionTool = expansionTool === "InspectPowerPoint" && executed.length === 1 && !executed[0]!.result.isError &&
+      hasInspectedSource(executed[0]!.result.content) ? "ComposePowerPoint" : undefined;
   }
 
-  yield { type: "turn_complete", reason: "max_turns", turnCount: state.turnCount };
+  yield { type: "turn_complete", reason: finish("max_turns"), turnCount: state.turnCount };
   return {
     state,
     usage: totalUsage,
@@ -1814,6 +2014,13 @@ export async function* query(
     reason: "max_turns",
   };
   } finally {
-    await endComputerUseIndicatorSession(params.toolContext.sessionId);
+    try {
+      if (activeRequestStartedAt !== undefined) await recordExecution(executionContext, { phase: "request_end", model: params.model,
+        status: params.abortSignal?.aborted ? "aborted" : "interrupted", durationMs: Date.now() - activeRequestStartedAt,
+        billingStatus: activePlatformReceipt.current?.authoritative ? activePlatformReceipt.current.status : "unverified",
+        ...(activePlatformReceipt.current ? { platformReceipt: activePlatformReceipt.current } : {}) });
+      await recordExecution(executionContext, { phase: "turn_end", status: params.abortSignal?.aborted ? "aborted" : executionStatus,
+        durationMs: Date.now() - queryStartedAt, usage: { ...totalUsage }, timings: currentTurnTimings() });
+    } finally { await endComputerUseIndicatorSession(params.toolContext.sessionId); }
   }
 }

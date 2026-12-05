@@ -209,7 +209,7 @@ export interface QueryEngineOptions {
   permissionSettings?: PermissionSettings;
   sessionPermissionRules?: PermissionRuleSet;
   onPermissionRequest?: (request: PermissionRequest) => Promise<PermissionDecision>;
-  /** Optional bound for specialized agent sessions; ordinary sessions retain the normal loop limit. */
+  /** Optional hard limit on model rounds. Without a limit, tool continuations stay in the same turn. */
   maxTurns?: number;
 }
 

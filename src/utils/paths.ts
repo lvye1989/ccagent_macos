@@ -47,6 +47,8 @@
 
 import * as os from "node:os";
 import * as path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
+import type { TaskScratch } from "./toolTemp.js";
 
 const DIR_NAME = ".ccagent";
 const SETTINGS_FILE = "settings.json";
@@ -119,16 +121,11 @@ export function getStreamDebugLogPath(): string {
   return getCCAgentPath("stream-debug.log");
 }
 
-/**
- * Returns the private temporary directory for this CCAGENT process.
- *
- * Shell tools point TEMP/TMP/TMPDIR here so an artifact created by a shell
- * command can be consumed by Read/Grep/Glob without granting file tools access
- * to the whole operating-system temp directory. The process id separates
- * concurrent CCAGENT sessions; callers create the directory lazily.
- */
+/** Shared by the prompt, file tools, sandbox and native shell tools for the active task. */
+export const taskScratchScope = new AsyncLocalStorage<TaskScratch>();
+
 export function getToolTempRoot(): string {
-  return getCCAgentPath("tmp", `process-${process.pid}`);
+  return taskScratchScope.getStore()?.root ?? getCCAgentPath("tmp", `process-${process.pid}`);
 }
 
 // ─── Project (<cwd>/.ccagent/...) ─────────────────────────────────

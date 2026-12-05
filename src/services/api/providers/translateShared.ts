@@ -44,16 +44,16 @@ export function toolResultImages(result: unknown): Array<{ data?: string; mimeTy
 }
 
 /** Normalize a provider/universal stop reason to the Anthropic vocabulary. */
-export function normalizeStopReason(raw: string | undefined): string {
+export function normalizeStopReason(raw: string | undefined, hasToolUse = false): string {
   // Providers disagree on casing — Gemini emits uppercase (STOP, MAX_TOKENS),
   // OpenAI lowercase (stop, length). Fold to lowercase before matching.
-  switch (raw?.toLowerCase()) {
+  const reason = raw?.toLowerCase();
+  if (reason === "max_tokens" || reason === "length") return "max_tokens";
+  if (hasToolUse) return "tool_use";
+  switch (reason) {
     case "tool_use":
     case "tool_calls":
       return "tool_use";
-    case "max_tokens":
-    case "length":
-      return "max_tokens";
     case "stop_sequence":
       return "stop_sequence";
     case "end_turn":

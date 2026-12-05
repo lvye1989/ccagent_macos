@@ -37,7 +37,7 @@ test('Qwen tier quote boundaries modes validation and native catalogue preservat
       }
     }
     const bounded = quoteDefinition(definition(), 'CNY', amounts(128n, 128n), at, undefined, true);
-    assert.equal(bounded.chargeMicro, 4180800n); // cached/uncached budgets are alternatives for selecting the tier.
+    assert.equal(bounded.chargeMicro, 3848000n); // 128 uncached input and 10 output tokens in the first tier.
   });
   await t.test('missing usage and input beyond the last priced tier cannot select a cheaper fallback', () => {
     assert.throws(() => quoteDefinition(definition(), 'CNY', { input_tokens: 1n, output_tokens: 1n }, at), { code: 'USAGE_NOT_MEASURABLE' });

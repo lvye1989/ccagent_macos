@@ -91,5 +91,25 @@ test('versioned service catalogue, exact tariff quotes and route-price binding',
       assert.equal(selection.usdCny, '7.2');
       assert.equal((await publishedRoute(route.id)).usdCny, '7.3');
     });
+    await t.test('the wallet admits the exact worst-case input quote and rejects one micro-yuan less', async () => {
+      const { createKey } = await import('../src/core/keys');
+      const { postLedger, walletFor, authorizeUsage, finishUsage } = await import('../src/core/wallet');
+      const { key } = await createKey(actor, 'Input quote fixture');
+      const at = new Date('2026-12-03T16:50:00Z');
+      const quote = quoteDefinition(temporal, 'CNY', { input_tokens: 490234n, cached_input_tokens: 490234n, output_tokens: 8192n }, at, undefined, true);
+      const authorize = (idempotencyKey: string) => authorizeUsage({ userId: actor, keyId: key.id, routeId: route.id, taskId: 'input-quote', idempotencyKey,
+        requestHash: '0'.repeat(64), priceSnapshot: { fixture: true }, authorized: quote.chargeMicro });
+      await database().db.transaction(tx => postLedger(tx, actor, 'just-short', 'adjustment', quote.chargeMicro - 1n, 0n));
+      await assert.rejects(authorize('short'), { status: 402, code: 'INSUFFICIENT_BALANCE' });
+      assert.equal((await walletFor(actor)).frozen, 0n);
+      await database().db.transaction(tx => postLedger(tx, actor, 'exact-funds', 'adjustment', 1n, 0n));
+      const { reservation } = await authorize('exact');
+      assert.equal((await walletFor(actor)).frozen, quote.chargeMicro);
+      const actual = quoteDefinition(temporal, 'CNY', { input_tokens: 513n, cached_input_tokens: 71168n, output_tokens: 855n }, at);
+      await finishUsage({ userId: actor, reservationId: reservation.id, charged: actual.chargeMicro, usage: {} });
+      const wallet = await walletFor(actor);
+      assert.equal(wallet.frozen, 0n);
+      assert.equal(wallet.balance, quote.chargeMicro - actual.chargeMicro);
+    });
   } finally { delete process.env[credentialEnv]; await closeDatabase(); await fixture.cleanup(); }
 });

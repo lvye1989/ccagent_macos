@@ -16,6 +16,7 @@ import { QueryEngine, type QueryEngineEvent } from "../core/queryEngine.js";
 import { readImageTool } from "../tools/readImageTool.js";
 import { fileReadTool } from "../tools/fileReadTool.js";
 import { addPastedImage, imageRefToken } from "../core/pastedImages.js";
+import { clearLocalModelRuntime, envMain, saveLocalServices } from "../services/localModelServices.js";
 
 type Dependencies = NonNullable<Parameters<typeof prepareOfficialImageReferences>[4]>;
 const main = "ccagent:deepseek-main", selected = "ccagent:deepseek-selected", native = "ccagent:native-vision";
@@ -90,27 +91,35 @@ async function runEngineFixture() {
   const account = await startAccountFixture(base, { handleService: async (request, response, owner) => {
     const url = new URL(request.url!, "http://127.0.0.1");
     const reply = (status: number, value: unknown) => { response.writeHead(status); response.end(JSON.stringify(value)); return true; };
-    if (!owner) return reply(401, { code: "UNAUTHORIZED" });
+    const local = url.pathname === "/local/chat/completions";
+    if (!local && !owner) return reply(401, { code: "UNAUTHORIZED" });
     if (url.pathname === "/api/account/me") return reply(200, { user: owner, permissions: [] });
     if (url.pathname === "/api/account/wallet") return reply(200, { wallet: { available: "1000000", frozen: "0" }, entries: [] });
     if (url.pathname.startsWith("/api/account/calls/")) return reply(404, { code: "CALL_NOT_FOUND" });
-    if (!url.pathname.startsWith("/v1/")) return false;
-    assert.equal(request.headers.authorization, `Bearer ${key}`);
+    if (!local && !url.pathname.startsWith("/v1/")) return false;
+    if (!local) assert.equal(request.headers.authorization, `Bearer ${key}`);
     if (url.pathname === "/v1/models") return reply(200, { data: routes, defaults: { chat: roles.main, vision: roles.image } });
-    assert.equal(url.pathname, "/v1/chat/completions");
+    if (!local) assert.equal(url.pathname, "/v1/chat/completions");
     let raw = ""; for await (const chunk of request) raw += chunk;
     const body = JSON.parse(raw), taskId = String(request.headers["x-ccagent-task-id"]); requests.push({ body, taskId });
-    assert(taskId && taskId !== "undefined");
-    if (body.model === "official-vision") {
-      assert(JSON.stringify(body).includes("data:image/png;base64,"), "The real ReadImage transport sends pixels to official vision");
+    const isVision = body.model === "official-vision" || body.model === "local-vision";
+    const nativeMain = body.model === "local-native";
+    if (local) {
+      assert(!request.headers.cookie);
+      assert.equal(request.headers.authorization, "Bearer " + (isVision ? "vision-fixture" : "main-fixture"));
+    } else assert(taskId && taskId !== "undefined");
+    if (isVision) {
+      assert(JSON.stringify(body).includes("data:image/png;base64,"), "ReadImage sends the original pixels to the selected vision model");
       assert(!body.tools?.length, "The vision extraction has no native tools");
       if (visionMode === "fail") return reply(400, { code: "UNPRICED_CAPABILITY" });
       if (visionMode === "hold") {
         held++; response.writeHead(200, { "content-type": "text/event-stream" }); response.flushHeaders();
         response.once("close", () => { held--; }); visionArrived?.(); return true;
       }
+    } else if (nativeMain) {
+      assert(JSON.stringify(body).includes("data:image/png;base64,"), "A native multimodal main receives pixels without a dedicated vision role");
     } else {
-      assert(["deepseek-main", "deepseek-selected"].includes(body.model));
+      assert(["deepseek-main", "deepseek-selected", "local-text"].includes(body.model));
       assert(!JSON.stringify(body).includes("data:image/"), "DeepSeek never receives current or historical pixels");
       assert(body.tools.some((tool: any) => tool.function.name === "ReadImage"), "The actual dispatcher tool is offered to the main model");
     }
@@ -123,7 +132,7 @@ async function runEngineFixture() {
     const allText = body.messages.flatMap((message: any) => typeof message.content === "string" ? [message.content] : (message.content ?? []).map((part: any) => part.text ?? "")).join("\n");
     const toolNames = (body.messages ?? []).flatMap((message: any) => (message.tool_calls ?? []).map((tool: any) => tool.function.name));
     let delta: Record<string, unknown>, finish: string;
-    if (body.model === "official-vision") { delta = { role: "assistant", content: "TOOL_VISION_EVIDENCE: EXIT arrow points right." }; finish = "stop"; }
+    if (isVision || nativeMain) { delta = { role: "assistant", content: "TOOL_VISION_EVIDENCE: EXIT arrow points right." }; finish = "stop"; }
     else if (allText.includes("READ_IMAGE_FROM_TOOL") && !toolNames.includes("Read")) {
       delta = { role: "assistant", tool_calls: [{ index: 0, id: `read-file-${requests.length}`, type: "function", function: { name: "Read", arguments: JSON.stringify({ file_path: "source.png" }) } }] }; finish = "tool_calls";
     } else if (toolResults.length > 0 && (!allText.includes("READ_IMAGE_FROM_TOOL") || toolNames.includes("ReadImage"))) {
@@ -232,7 +241,37 @@ async function runEngineFixture() {
       assert.equal(scopeResult.result.reason, "model_error"); assert.equal(requests.length, before);
       pass("disabled official auxiliaries and missing ReadImage scope both block before any main or vision model request");
     }
+    {
+      const envFile = path.join(entered.home, ".env");
+      const baseURL = account.origin + "/local";
+      allowedFixtureEndpoint = baseURL + "/chat/completions";
+      const mainEnv = "CCAGENT_MAIN_BASE_URL=" + baseURL + "\nCCAGENT_MAIN_API_KEY=main-fixture\n";
+      await fs.writeFile(envFile, mainEnv + "CCAGENT_MAIN_MODEL=local-text\nQWEN_MODEL=local-vision\nQWEN_API_KEY=vision-fixture\nQWEN_BASE_URL=" + baseURL);
+      await saveLocalServices(workspace, { enabled: true, envFile });
+      const pasted = addPastedImage({ block: { type: "image", source: { type: "base64", media_type: "image/png", data: png.toString("base64") } }, mediaType: "image/png", bytes: png.byteLength, filename: "clipboard.png" });
+      for (const input of ["读取 @source.png", "分析剪贴板 " + imageRefToken(pasted)]) {
+        const engine = makeEngine("local-image", { model: envMain }), before = requests.length;
+        const result = await collect(engine, input);
+        assert.equal(result.result.reason, "completed", result.events.flatMap(event => event.type === "error" ? [event.error.message] : []).join("\n"));
+        assert.deepEqual(requests.slice(before).map(item => item.body.model), ["local-text", "local-vision", "local-text"]);
+        assert(result.events.some(event => event.type === "tool_use_done" && event.name === "ReadImage" && !event.result.isError));
+        assertTextOnly(engine.getState().messages);
+      }
+      await fs.writeFile(envFile, mainEnv + "CCAGENT_MAIN_MODEL=local-text");
+      await saveLocalServices(workspace, { enabled: true, envFile });
+      const before = requests.length, result = await collect(makeEngine("local-main-cloud-image", { model: envMain }), "读取 @source.png");
+      assert.equal(result.result.reason, "completed");
+      assert.deepEqual(requests.slice(before).map(item => item.body.model), ["local-text", "official-vision", "local-text"]);
+      await fs.writeFile(envFile, "QWEN_MODEL=local-vision\nQWEN_API_KEY=vision-fixture\nQWEN_BASE_URL=" + baseURL);
+      await saveLocalServices(workspace, { enabled: true, envFile });
+      const reverse = requests.length, cloudMain = await collect(makeEngine("cloud-main-local-image"), "读取 @source.png");
+      assert.equal(cloudMain.result.reason, "completed");
+      assert.deepEqual(requests.slice(reverse).map(item => item.body.model), ["deepseek-main", "local-vision", "deepseek-main"]);
+      pass("Local .env overrides and official fallbacks can be mixed independently for main and vision");
+    }
   } finally {
+    allowedFixtureEndpoint = undefined;
+    clearLocalModelRuntime();
     await account.close();
     for (const [name, value] of Object.entries(previous)) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
     const relative = path.relative(parent, await fs.realpath(temporary));
@@ -244,7 +283,12 @@ let checks = 0;
 const pass = (label: string) => console.log(`PASS ${++checks} ${label}`);
 const originalFetch = globalThis.fetch;
 let networkAttempts = 0;
-globalThis.fetch = async () => { networkAttempts++; throw new Error("This offline suite forbids all network requests"); };
+let allowedFixtureEndpoint: string | undefined;
+globalThis.fetch = async (input, options) => {
+  const url = input instanceof Request ? input.url : String(input);
+  if (url === allowedFixtureEndpoint) return originalFetch(input, options);
+  networkAttempts++; throw new Error("This offline suite forbids external network requests");
+};
 try {
   {
     const f = fixture(), messages = [{ role: "user", content: "Plain follow-up" }] as MessageParam[];

@@ -63,9 +63,9 @@ function configurationStore(): SecureCredentialStore<PlatformConfiguration> {
   return accountStores().configuration;
 }
 
-export async function configurePlatform(origin: string): Promise<string> {
+export async function configurePlatform(origin: string, assertCurrent?: () => Promise<void>): Promise<string> {
   const normalized = normalizePlatformOrigin(origin);
-  await configurationStore().write({ origin: normalized });
+  await configurationStore().write({ origin: normalized }, assertCurrent);
   leases.clear();
   return normalized;
 }
@@ -155,13 +155,16 @@ export async function requirePlatformScope(maxAgeMs = 1500): Promise<AccountSess
   return session;
 }
 
+export function hasApplicationMaintenancePermissions(permissions: readonly string[]): boolean {
+  return ["admin.read", "roles.write", "settings.write"].every(permission => permissions.includes(permission));
+}
+
 /** No cached/admin hint from a browser or model can authorize application maintenance. */
 export async function canMaintainApplication(): Promise<boolean> {
   try {
     const session = await requirePlatformScope(0);
     const access = await (await getPlatformAccountClient()).accountAccess();
     // Require the existing administrative write capabilities, not dashboard read access alone.
-    return access.user.id === session.user.id
-      && ["admin.read", "roles.write", "settings.write"].every(permission => access.permissions.includes(permission));
+    return access.user.id === session.user.id && hasApplicationMaintenancePermissions(access.permissions);
   } catch { return false; } // Offline, expired, revoked and switched accounts fail closed.
 }

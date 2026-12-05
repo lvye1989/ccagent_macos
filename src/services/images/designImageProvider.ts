@@ -1,5 +1,7 @@
 import { getPlatformGatewayClient, refreshOfficialImageCatalog, PlatformServiceError } from "../../platform/gatewayClient.js";
 import { runOfficialImageTask, resumeOfficialImageTask } from "./officialImageTasks.js";
+import type { OfficialServiceRoute } from "../../platform/serviceState.js";
+import { kieImageModels } from "../../platform/kieImageModels.js";
 
 export type DesignImageProvider = "dashscope" | "openai" | "official";
 export interface DesignRaster { dataURL: string; mimeType: "image/png" | "image/jpeg" | "image/webp"; width: number; height: number; name?: string }
@@ -18,14 +20,16 @@ export class DesignImageError extends Error {
   constructor(message: string, readonly status = 400, readonly code = "DESIGN_IMAGE_INVALID") { super(message); this.name = "DesignImageError"; }
 }
 const problem = (message: string, status = 400, code = "DESIGN_IMAGE_INVALID"): never => { throw new DesignImageError(message, status, code); };
-const KIE_MODEL = /^gpt-image-2-5-(?:flare|sunburst)-(?:text-to-image|image-to-image)$/;
+export function designImageRoutes(routes: OfficialServiceRoute[]): OfficialServiceRoute[] {
+  return routes.filter(route => route.service === "image" && route.protocol === "kie-images" && kieImageModels.some(([model]) => model === route.upstreamModel)).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
 async function loadConfig(_workspace: string, snapshot?: { gateway?: DesignImageDependencies["gateway"] }): Promise<PrivateConfig> {
   // Whiteboard always uses the account gateway. Never inspect personal settings,
   // personal credentials, inherited IMAGE_EDIT_* or workspace .env overrides.
   try {
     const fresh = await refreshOfficialImageCatalog(), state = fresh.configuration;
     if (snapshot) snapshot.gateway = fresh.client;
-    const routes = state.routes.filter(route => route.service === "image" && route.protocol === "kie-images" && KIE_MODEL.test(route.upstreamModel ?? "")).sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+    const routes = designImageRoutes(state.routes);
     const model = routes.some(route => route.id === state.roles.imageGeneration) ? state.roles.imageGeneration! : routes[0]?.id ?? "";
     const config: DesignImageConfig = { configured: routes.length > 0, provider: "official", model, baseURL: "", source: "official", hasKey: true, maxReferences: 16, defaultExplicit: Boolean(state.roles.imageGeneration), routes: routes.map(({ id, name, upstreamModel }) => ({ id, name, upstreamModel })) };
     const available = (imageCount: number) => { try { selectDesignImageRoute(config, imageCount); return true; } catch { return false; } };

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { and, desc, eq, lte, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import { calculateCharge, type CostComponent } from '../../../src/platform/money';
+import { calculateCharge } from '../../../src/platform/money';
 import { priceDefinition, type PriceDefinition, type PriceTier, type UsageMetric } from '../../../src/platform/pricingDefinition';
 export { priceDefinition, applyRequestPricing } from '../../../src/platform/pricingDefinition';
 export type { PriceDefinition, UsageMetric } from '../../../src/platform/pricingDefinition';
@@ -74,6 +74,11 @@ export function selectedTariff(definition: PriceDefinition, at: Date, upperBound
   const weekday = beijing.getUTCDay(), hour = beijing.getUTCHours();
   return weekday >= 1 && weekday <= 5 && ((hour >= 9 && hour < 12) || (hour >= 14 && hour < 18)) && !definition.tariff.holidays.includes(beijing.toISOString().slice(0, 10)) ? 'peak' : 'off-peak';
 }
+function scaledPrice(price: string): bigint {
+  const [whole, fraction = ''] = price.split('.');
+  return BigInt(whole! + fraction.padEnd(12, '0'));
+}
+
 export function quoteDefinition(definition: PriceDefinition, currency: 'CNY' | 'USD', quantities: Partial<Record<UsageMetric, bigint>>, at: Date, usdCny?: string, upperBound = false, requestBody: Record<string, unknown> = {}) {
   const tariff = selectedTariff(definition, at, upperBound);
   const known = new Set(definition.rates.map(rate => rate.metric));
@@ -92,18 +97,28 @@ export function quoteDefinition(definition: PriceDefinition, currency: 'CNY' | '
     if (!chosen) throw new HttpError(503, 'PRICE_TIER_UNAVAILABLE', '实际输入用量超出已配置价格阶梯，请核对供应商账单。');
     if (!upperBound) priceTier = { inputTokens: tierInput.toString(), upToInputTokens: chosen.upToInputTokens, thinking };
   }
-  const components: CostComponent[] = definition.rates.map(rate => {
+  const components = definition.rates.map(rate => {
     const quantity = quantities[rate.metric];
     if (quantity === undefined || quantity < 0n) throw new HttpError(503, 'USAGE_NOT_MEASURABLE', '服务用量尚不能核实。');
     let publicPrice: string;
     if ('tiers' in rate) {
       const eligible = rate.tiers.filter((tier, index) => upperBound ? index === 0 || BigInt(rate.tiers[index - 1]!.upToInputTokens) < tierInput : tierInput <= BigInt(tier.upToInputTokens));
       const prices = eligible.map(tier => thinking && rate.metric === 'output_tokens' ? tier.thinkingPrice! : tier.price);
-      const scaled = (value: string) => { const [whole, fraction = ''] = value.split('.'); return BigInt(whole!) * 1000000000000n + BigInt(fraction.padEnd(12, '0')); };
-      publicPrice = upperBound ? prices.reduce((a, b) => scaled(a) >= scaled(b) ? a : b) : prices[0]!;
+      publicPrice = upperBound ? prices.reduce((a, b) => scaledPrice(a) >= scaledPrice(b) ? a : b) : prices[0]!;
     } else publicPrice = tariff === 'off-peak' ? rate.offPeakPrice! : rate.price;
-    return { quantity, unitQuantity: rate.unitQuantity, publicPrice, currency };
+    return { metric: rate.metric, quantity, unitQuantity: rate.unitQuantity, publicPrice, currency };
   });
+  if (upperBound) {
+    const uncached = components.find(rate => rate.metric === 'input_tokens');
+    const cached = components.find(rate => rate.metric === 'cached_input_tokens');
+    if (uncached && cached) {
+      // Both limits describe the same input. Allocate its worst-case split by exact per-token cost.
+      const total = uncached.quantity > cached.quantity ? uncached.quantity : cached.quantity;
+      const uncachedCostsMore = scaledPrice(uncached.publicPrice) * BigInt(cached.unitQuantity) >= scaledPrice(cached.publicPrice) * BigInt(uncached.unitQuantity);
+      if (uncachedCostsMore) cached.quantity = total - uncached.quantity;
+      else uncached.quantity = total - cached.quantity;
+    }
+  }
   return { ...calculateCharge(components, '1.3', usdCny), tariff, ...(priceTier ? { priceTier } : {}) };
 }
 
