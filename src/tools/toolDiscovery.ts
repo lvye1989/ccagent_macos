@@ -102,7 +102,7 @@ export class ToolDiscovery {
   getVisibleTools(available = this.getAvailable(), presentationTask = false): Anthropic.Tool[] {
     // Narrow scopes without discovery must retain their explicitly allowed tools.
     if (!available.some((tool) => tool.name === TOOL_SEARCH_NAME)) return available;
-    return available.filter((tool) => CORE_TOOL_NAMES.has(tool.name) || this.selected.has(tool.name) || (presentationTask && isPowerPointTool(tool.name)));
+    return available.filter((tool) => CORE_TOOL_NAMES.has(tool.name) || tool.name === "ExitPlanMode" || this.selected.has(tool.name) || (presentationTask && isPowerPointTool(tool.name)));
   }
 
   reset(messages: readonly MessageParam[] = []): void {

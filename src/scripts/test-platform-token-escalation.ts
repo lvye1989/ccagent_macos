@@ -107,7 +107,7 @@ async function run(model: string, name: string) {
   scenario = name; const before = requests.length;
   const journal: ExecutionEvent[] = [];
   const iterator = query({ messages: [{ role: "user", content: "SCENARIO_" + scenario }], model, contextWindow: 262144,
-    ...(name.endsWith("split-write") || name.startsWith("reasoning-limit") ? { tools: getToolsApiParams("full"), permissionMode: "full" as const } : {}),
+    ...(name.endsWith("split-write") || name.startsWith("reasoning-limit") ? { tools: getToolsApiParams("full").filter(tool => ["Glob", "Read", "Write", "Edit"].includes(tool.name)), permissionMode: "full" as const } : {}),
     toolContext: { cwd: workspace, sessionId: "token-limit-fixture-" + scenario,
       recordExecutionEvent: async event => { journal.push(event); } }, maxTurns: 16, abortSignal: AbortSignal.timeout(40000) });
   const events: AgenticLoopEvent[] = [];

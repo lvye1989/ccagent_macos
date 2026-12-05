@@ -30,7 +30,7 @@ export async function startWhiteboardAIFixture(options: { reviewReads?: boolean 
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-store" });
       if (lastUser.includes("MODE_SWITCH_")) {
         const chunk = (delta: unknown, reason: string | null) => res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: reason }] })}\n\n`);
-        if (toolNames.length) {
+        if (toolNames.some(name => name !== "ToolSearch")) {
           chunk({ content: "MODE_SWITCH_COMPLETE" }, "stop"); res.end("data: [DONE]\n\n"); return;
         }
         let name = "Write", args: Record<string, unknown> = { file_path: path.join(workspace, "mode-switch.txt"), content: "mode-switch fixture" };
@@ -40,6 +40,14 @@ export async function startWhiteboardAIFixture(options: { reviewReads?: boolean 
           name = "WebFetch"; args = { url: "http://127.0.0.1:1/synthetic", prompt: "Read the fixture" };
         } else if (lastUser.includes("MODE_SWITCH_QUESTION")) {
           name = "AskUserQuestion"; args = { questions: [{ header: "Fixture", question: "Choose a shape?", options: [{ label: "Circle" }, { label: "Square" }] }] };
+        }
+        if (!body.tools?.some(tool => tool.function.name === name)) {
+          assert.ok(body.tools?.some(tool => tool.function.name === "ToolSearch"));
+          chunk({ tool_calls: [{ index: 0, id: "mode-discover-" + calls, type: "function", function: {
+            name: "ToolSearch", arguments: JSON.stringify({ names: [name] }),
+          } }] }, "tool_calls");
+          res.end("data: [DONE]\n\n");
+          return;
         }
         const planned = lastUser.includes("MODE_SWITCH_PARALLEL") ? [args, { ...args, limit: 1 }] : [args];
         chunk({ tool_calls: planned.map((input, index) => ({ index, id: `mode-tool-${calls}-${index}`, type: "function", function: { name, arguments: JSON.stringify(input) } })) }, null);
