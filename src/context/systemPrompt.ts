@@ -108,11 +108,14 @@ export async function getRuntimeEnvironmentContext(cwd: string): Promise<Runtime
 }
 
 function formatEnvironmentContext(context: RuntimeEnvironmentContext, includeRuntimeState: boolean): string {
+  const hasTaskScratch = Boolean(taskScratchScope.getStore());
   const lines = [
     "Environment:",
     "- Current working directory: " + context.cwd,
-    "- CCAGENT temporary directory: " + context.toolTempRoot + " (shell TEMP/TMP/TMPDIR; readable by file tools)",
-    ...(taskScratchScope.getStore() ? [
+    hasTaskScratch && !includeRuntimeState
+      ? "- CCAGENT temporary directory: use the shell TEMP/TMP/TMPDIR path, which file tools can read."
+      : "- CCAGENT temporary directory: " + context.toolTempRoot + " (shell TEMP/TMP/TMPDIR; readable by file tools)",
+    ...(hasTaskScratch ? [
       "- Create intermediate scripts, trial exports, render previews for verification, and diagnostics in the task temporary directory. CCAGENT cleans it after delivery.",
       "- Save requested deliverables, their required assets, and sources the user wants to keep in the workspace. Verify and link the final files. Leave pre-existing project files where they are. Do not sweep the workspace or move its files into a temporary directory for cleanup.",
     ] : []),
