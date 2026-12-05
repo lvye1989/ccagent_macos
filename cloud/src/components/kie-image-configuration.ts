@@ -1,10 +1,5 @@
 /** Public KIE GPT Image 2.5 contract. No provider credential belongs in client state. */
-export const kieImageModels = [
-  ['gpt-image-2-5-flare-text-to-image', 'GPT Image 2.5 Flare · 文生图'],
-  ['gpt-image-2-5-flare-image-to-image', 'GPT Image 2.5 Flare · 图生图'],
-  ['gpt-image-2-5-sunburst-text-to-image', 'GPT Image 2.5 Sunburst · 文生图'],
-  ['gpt-image-2-5-sunburst-image-to-image', 'GPT Image 2.5 Sunburst · 图生图'],
-] as const;
+export { kieImageModels } from '../../../src/platform/kieImageModels';
 export const kieImagePriceSource = 'https://kie.ai/gpt-image-2-5';
 export const kieImageBaseUrl = 'https://api.kie.ai/api/v1';
 export const kieImageMetrics = ['output_images_1k', 'output_images_2k', 'output_images_4k'] as const;

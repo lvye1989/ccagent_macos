@@ -6,7 +6,7 @@ const ollamaCapabilities = new Map<string, { value: boolean | undefined; expires
 function isOllama(profile: ModelProfile): boolean {
   if (!profile.baseURL || profile.protocol !== "openai-chat") return false;
   try {
-    return profile.id === "ollama" || new URL(profile.baseURL).port === "11434" ||
+    return profile.provider === "ollama" || profile.id === "ollama" || new URL(profile.baseURL).port === "11434" ||
       profile.baseURL.replace(/\/+$/, "") === process.env.OLLAMA_BASE_URL?.replace(/\/+$/, "");
   } catch { return false; }
 }

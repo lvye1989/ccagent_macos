@@ -186,12 +186,16 @@ try {
     const cli = caseCaptures("cli-" + mode), webRequests = caseCaptures("web-" + mode);
     assert.equal(cli.length, 5); assert.equal(webRequests.length, 5);
     const initial = sortedTools(cli[0]!.tools);
-    assert.deepEqual(new Set(initial.map(tool => tool.function.name)), CORE_TOOL_NAMES, "both entrypoints start with only core schemas");
+    const initialNames = new Set(CORE_TOOL_NAMES);
+    if (mode === "plan") initialNames.add("ExitPlanMode");
+    assert.deepEqual(new Set(initial.map(tool => tool.function.name)), initialNames, "both entrypoints start with core and any active plan controls");
     assert.deepEqual(sortedTools(webRequests[0]!.tools), initial);
     const expected = sortedTools(cli[1]!.tools);
     assert.equal(expected.length, CORE_TOOL_NAMES.size + 7, "only explicitly discovered schemas join the core set");
     const names = expected.map(tool => tool.function.name);
     assert.equal(new Set(names).size, names.length, "No duplicate model-visible identities");
+    assert.ok(!names.some(name => ["InspectPowerPoint", "ComposePowerPoint", "ReviewPowerPoint"].includes(name)),
+      "Neither entrypoint advertises presentation tools to a plain-text task");
     assert.ok(names.includes("mcp__parity-local__echo")); assert.ok(names.includes("BrowserSearch")); assert.ok(names.includes("ReadImage")); assert.ok(names.includes("Agent"));
     assert.ok(names.includes("TeamCreate"), "Equivalent enabled team settings must preserve team tools");
     assert.equal(names.includes("EnterPlanMode"), mode !== "plan"); assert.equal(names.includes("ExitPlanMode"), mode === "plan");

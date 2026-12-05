@@ -31,7 +31,6 @@ function assert(condition: unknown, label: string): void {
 async function main(): Promise<void> {
   const root = await mkdtemp(path.join(os.tmpdir(), "ccagent-workfriend-"));
   const previousHome = process.env.CCAGENT_HOME;
-  const previousDashscopeKey = process.env.DASHSCOPE_API_KEY;
   process.env.CCAGENT_HOME = path.join(root, ".ccagent");
   try {
     console.log("[1] registration + slash command");
@@ -179,18 +178,30 @@ async function main(): Promise<void> {
     assert(docx.subarray(0, 2).toString() === "PK", "Word output is a ZIP-based DOCX");
     assert(docx.includes(Buffer.from("word/document.xml")), "DOCX contains the main Word document part");
 
-    delete process.env.DASHSCOPE_API_KEY;
-    const voice = await workfriendDeliverTool.call(
-      { format: "voice", content: "A short check-in.", output_path: path.join(root, "voice.wav") },
-      { cwd: root },
-    );
-    assert(voice.isError && String(voice.content).includes("DASHSCOPE_API_KEY"), "voice delivery fails clearly when no key is configured");
+    const voiceEnvironment = ["CCAGENT_ACCOUNT_ID", "DASHSCOPE_API_KEY", "QWEN_API_KEY", "QWEN_TTS_API_KEY"];
+    const previousVoiceEnvironment = voiceEnvironment.map(name => [name, process.env[name]] as const);
+    const fetchBefore = globalThis.fetch;
+    let voiceRequests = 0;
+    try {
+      for (const name of voiceEnvironment) delete process.env[name];
+      globalThis.fetch = async () => { voiceRequests++; throw new Error("Unexpected voice provider request"); };
+      const voice = await workfriendDeliverTool.call(
+        { format: "voice", content: "A short check-in.", output_path: path.join(root, "voice.wav") },
+        { cwd: root },
+      );
+      assert(voice.isError && /语音合成配置.*API Key/.test(String(voice.content)), "voice delivery explains where to configure a missing key");
+      assert(voiceRequests === 0, "missing voice credentials block provider requests");
+    } finally {
+      globalThis.fetch = fetchBefore;
+      for (const [name, value] of previousVoiceEnvironment) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
   } finally {
     clearWorkfriendTimers();
     if (previousHome === undefined) delete process.env.CCAGENT_HOME;
     else process.env.CCAGENT_HOME = previousHome;
-    if (previousDashscopeKey === undefined) delete process.env.DASHSCOPE_API_KEY;
-    else process.env.DASHSCOPE_API_KEY = previousDashscopeKey;
     await rm(root, { recursive: true, force: true });
   }
   console.log(failures === 0 ? "\nALL PASS" : `\n${failures} FAILED`);

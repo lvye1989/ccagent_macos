@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import net from "node:net";
 import { createHash } from "node:crypto";
 import { startAccountFixture } from "./helpers/accountFixture.js";
-import { accountHome, enterPlatformAccount, OFFICIAL_ACCOUNT_ORIGIN } from "../platform/account.js";
+import { accountHome, enterPlatformAccount } from "../platform/account.js";
 import { QueryEngine } from "../core/queryEngine.js";
 import { query, runTools } from "../core/agenticLoop.js";
 import { AccountError } from "../platform/accountClient.js";
@@ -100,18 +100,9 @@ try {
     try {
       assert.equal((await fetch(origin, { redirect: "manual" })).status, 303);
       assert.equal((await fetch(origin + "/login")).status, 200);
-      const config = await (await fetch(origin + "/api/account/config")).json() as { configured: boolean; origin: string };
-      assert.equal(config.configured, true);
-      assert.equal(config.origin, env.CCAGENT_CLOUD_URL?.trim() || OFFICIAL_ACCOUNT_ORIGIN);
+      const config = await (await fetch(origin + "/api/account/config")).json();
+      assert.deepEqual(config, { configured: true });
     } finally { await rename(saved, configuration); }
-  });
-  await test("advanced connection settings reject every alias of this local Web origin", async () => {
-    for (const selectedOrigin of [origin, `http://localhost:${port}`, `http://[::1]:${port}`]) {
-      const response = await post("/api/account/setup", { origin: selectedOrigin });
-      assert.equal(response.status, 400);
-      assert.match((await response.json() as { error: string }).error, /本机应用地址/);
-    }
-    assert.equal((await (await fetch(origin + "/api/account/config")).json() as { origin: string }).origin, fixture.origin);
   });
   const cookieA = await login(0), cookieB = await login(1);
   const get = (route: string, cookie: string) => fetch(origin + route, { headers: { cookie } });

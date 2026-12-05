@@ -7,6 +7,8 @@ import { randomUUID, timingSafeEqual } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { QueryEngine } from "../core/queryEngine.js";
+import { MAX_TOOL_TURNS } from "../core/agenticLoop.js";
+import { createMemoryExecutionJournal, projectTurnEvent, type ExecutionRecorder, type TurnOutcome } from "../session/execution.js";
 import type { QueryEngineEvent } from "../core/queryEngine.js";
 import { classifyUserInput } from "../ui/hooks/useAgentSession/inputClassification.js";
 import {
@@ -14,6 +16,8 @@ import {
   appendCompactionSnapshot,
   applySessionRetentionPolicy,
   createSessionId,
+  createExecutionRecorder,
+  createExecutionReplayFence,
   initSessionStorage,
   listProjectSessions,
   listPinnedSessionIds,
@@ -24,13 +28,14 @@ import {
   type TranscriptEntry,
 } from "../session/storage.js";
 import { configureFileHistory, restoreFileHistorySnapshots } from "../session/fileHistory.js";
-import { loadPermissionSettings, type PermissionDecision, type PermissionMode, type PermissionRequest } from "../permissions/permissions.js";
+import { loadPermissionSettings, PermissionModeChanged, type PermissionDecision, type PermissionMode, type PermissionRequest } from "../permissions/permissions.js";
 import type { UserQuestionRequest, UserQuestionResponse } from "../tools/Tool.js";
 import { DEFAULT_MODEL } from "../services/api/client.js";
 import { loadProfiles } from "../services/api/providers/profile.js";
 import { prepareBrowserSearchInput } from "../tools/browserSearchTool.js";
 import { readMergedStringSetting, readTrustedStringArraySetting } from "../utils/settings.js";
 import { loadEnv } from "../utils/loadEnv.js";
+import { effectiveModelHandle, envMain, envVision, localModelRuntime, refreshLocalModelRuntime } from "../services/localModelServices.js";
 import { syncWebSecrets } from "../utils/webSecrets.js";
 import { resolveApiKeyFromHelper } from "../services/api/apiKeyHelper.js";
 import { cleanupOldFileHistoryBackups } from "../session/fileHistory.js";
@@ -81,7 +86,7 @@ import { browseWorkingFolders, listFolderLocations, pickNativeWorkingFolder, res
 import { browseWorkspaceFiles, previewWorkspaceFile, serveWorkspaceFile, saveWorkspaceAttachment, MAX_UPLOAD } from "./webFiles.js";
 import { handleVisualization } from "./webVisualization.js";
 import { getAllUserCommands } from "../commands/userCommands/registry.js";
-import { isBuiltinCommandName } from "../commands/builtinCommandNames.js";
+import { isBuiltinCommandName, isTimedTurn } from "../commands/builtinCommandNames.js";
 import { requirePlatformScope, withVerifiedPlatformRequest } from "../platform/account.js";
 import { AccountError } from "../platform/accountClient.js";
 import { readServiceConfiguration } from "../platform/serviceState.js";
@@ -89,6 +94,7 @@ import { changeWebApp, webAppsView } from "./webApps.js";
 import { runPhotoshopWebTest } from "./webPhotoshop.js";
 import { runComfyuiWebTest } from "./webComfyui.js";
 import { runSketchupWebTest } from "./webSketchup.js";
+import { runSshNodeWebTest } from "./webSshNode.js";
 import { handleWhiteboard, WhiteboardError } from "./webWhiteboards.js";
 import { serveWhiteboardAsset, WHITEBOARD_EDITOR_CSP } from "./webWhiteboardAssets.js";
 import { createWhiteboardAIManager, WhiteboardAIError } from "./webWhiteboardAI.js";
@@ -125,19 +131,17 @@ async function listGitChanges(workspace: string): Promise<GitChange[]> {
   return changes;
 }
 
-type PendingInteraction = {
-  id: string;
-  kind: "permission" | "question";
-  payload: PermissionRequest | UserQuestionRequest;
-  resolve: (value: never) => void;
-};
+type PendingInteraction =
+  | { id: string; kind: "permission"; payload: PermissionRequest; resolve: (decision: PermissionDecision) => void; recheckPermission: () => void }
+  | { id: string; kind: "question"; payload: UserQuestionRequest; resolve: (response: UserQuestionResponse | null) => void };
 
 type WebExecution = {
+  timings?: import("../core/turnTimings.js").TurnTimings;
   id: string;
   startedAt: string;
   completedAt: string | null;
   reason: string | null;
-  tools: Array<{ id: string; name: string; startedAt: string; completedAt: string | null; phase?: "preparing" | "running"; isError?: boolean; outcome?: "handoff"; detail?: string; summary?: string; progress?: string }>;
+  tools: Array<{ id: string; name: string; startedAt: string; completedAt: string | null; phase?: "preparing" | "running"; isError?: boolean; outcome?: "handoff" | "discarded"; detail?: string; summary?: string; progress?: string }>;
 };
 
 type WebSession = {
@@ -154,9 +158,9 @@ type WebSession = {
   nextEventId: number;
   persistenceUnavailable: boolean;
   browserUrl?: string;
-  lastTurnReason?: string;
+  lastTurn: TurnOutcome;
   execution?: WebExecution;
-  pending?: PendingInteraction;
+  interactions: PendingInteraction[];
   modelFiles?: ModelFile[];
 };
 
@@ -202,11 +206,16 @@ async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promis
 function publish(session: WebSession, data: Record<string, unknown>): void {
   const timestamp = new Date().toISOString();
   if (data.type === "turn_started") {
-    session.lastTurnReason = undefined;
     session.execution = { id: randomUUID(), startedAt: timestamp, completedAt: null, reason: null, tools: [] };
+    session.lastTurn = { turnId: session.execution.id };
     data = { ...data, startedAt: timestamp };
   }
   const execution = session.execution;
+  if (data.type === "stream_restart" && (data.reason === "output_limit_continuation" || data.reason === "presentation_expansion_fallback") && execution) {
+    for (const tool of execution.tools) {
+      if (tool.phase === "preparing" && !tool.completedAt) { tool.outcome = "discarded"; tool.completedAt = timestamp; }
+    }
+  }
   if (execution && ["tool_preparing", "tool_start", "tool_done"].includes(String(data.type)) && typeof data.id === "string" && typeof data.name === "string") {
     let tool = execution.tools.find(item => item.id === data.id);
     if (!tool) {
@@ -230,11 +239,11 @@ function publish(session: WebSession, data: Record<string, unknown>): void {
     data = { ...data, detail: tool.progress };
   }
   if (data.type === "turn_complete") {
-    session.lastTurnReason = String(data.reason || "completed");
     if (execution) {
-      execution.completedAt = timestamp; execution.reason = session.lastTurnReason;
+      execution.completedAt = timestamp; execution.reason = String(data.reason || "completed");
+      execution.timings = data.timings as WebExecution["timings"];
     }
-    data = { ...data, completedAt: timestamp };
+    data = { ...data, completedAt: timestamp, ...terminalState(session) };
   }
   data = { ...data, timestamp, ...(execution ? { turnId: execution.id } : {}) };
   const event = { id: session.nextEventId++, data };
@@ -247,12 +256,38 @@ function publish(session: WebSession, data: Record<string, unknown>): void {
   }
 }
 
+function observeExecution(getSession: () => WebSession, record: ExecutionRecorder): ExecutionRecorder {
+  return async event => {
+    await record(event);
+    const session = getSession();
+    if (session.execution?.id === event.turnId) session.lastTurn = projectTurnEvent(session.lastTurn, event, session.id);
+  };
+}
+
+function terminalState(session: WebSession) {
+  const running = session.busy && !session.execution?.completedAt;
+  const failure = !running && session.lastTurn.reason === "model_error" ? session.lastTurn.failure ?? null : null;
+  const knownQuotaFailure = failure?.source === "gateway" &&
+    ["INSUFFICIENT_BALANCE", "KEY_LIMIT_EXCEEDED", "UPSTREAM_INSUFFICIENT_BALANCE"].includes(failure.code ?? "");
+  return { lastTurnReason: running ? null : session.lastTurn.reason ?? null, lastTurnFailure: failure,
+    resumableTurnId: knownQuotaFailure || (failure?.legacy && failure.requestId) ? session.lastTurn.turnId ?? null : null };
+}
+
+function publishNextInteraction(session: WebSession): void {
+  const next = session.interactions[0];
+  if (next) publish(session, { type: "interaction", id: next.id, kind: next.kind, request: next.payload });
+}
+
+function enqueueInteraction(session: WebSession, pending: PendingInteraction): void {
+  if (session.interactions.push(pending) === 1) publishNextInteraction(session);
+}
+
 function waitForPermission(session: WebSession, request: PermissionRequest): Promise<PermissionDecision> {
   if (session.scheduled && session.clients.size === 0) return Promise.resolve("deny");
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const id = randomUUID();
-    session.pending = { id, kind: "permission", payload: request, resolve: resolve as (value: never) => void };
-    publish(session, { type: "interaction", id, kind: "permission", request });
+    enqueueInteraction(session, { id, kind: "permission", payload: request, resolve,
+      recheckPermission: () => reject(new PermissionModeChanged()) });
   });
 }
 
@@ -260,8 +295,7 @@ function waitForQuestion(session: WebSession, request: UserQuestionRequest): Pro
   if (session.scheduled && session.clients.size === 0) return Promise.resolve(null);
   return new Promise((resolve) => {
     const id = randomUUID();
-    session.pending = { id, kind: "question", payload: request, resolve: resolve as (value: never) => void };
-    publish(session, { type: "interaction", id, kind: "question", request });
+    enqueueInteraction(session, { id, kind: "question", payload: request, resolve });
   });
 }
 
@@ -297,13 +331,14 @@ export function summarizeEvent(event: QueryEngineEvent): Record<string, unknown>
     // repeatedly copies image attachments and large tool results into SSE.
     case "messages_updated": return null;
     case "usage_updated": return { type: "usage", usage: event.totalUsage };
-    case "mode_changed": return { type: "mode", mode: event.mode };
+    // The session listens directly to mode changes, including those initiated inside a tool.
+    case "mode_changed": return null;
     case "command": return { type: "notice", tone: event.kind, message: event.message };
     case "notice": return { type: "notice", tone: event.tone, message: `${event.title}: ${event.body}` };
     case "api_retry": return { type: "notice", tone: "info", message: event.message };
     case "error": return { type: "notice", tone: "error", message: event.error.message };
     case "model_changed": return { type: "model", model: event.model, source: event.source };
-    case "stream_restart": return { type: "stream_restart" };
+    case "stream_restart": return { type: "stream_restart", reason: event.reason };
     case "compacted": return { type: "notice", tone: "info", message: "上下文已压缩，将继续执行当前任务。" };
     default: return null;
   }
@@ -311,14 +346,15 @@ export function summarizeEvent(event: QueryEngineEvent): Record<string, unknown>
 
 function sessionSnapshot(session: WebSession) {
   const state = session.engine.getState();
+  const pending = session.interactions[0];
   return {
     sessionId: session.id, model: state.model, mode: session.engine.getPermissionMode(), temporary: session.temporary, browserUrl: session.browserUrl ?? null,
     messages: state.messages, usage: state.totalUsage, busy: session.busy, team: session.team,
     modelFiles: session.modelFiles ?? [],
     execution: session.execution ?? null, serverTime: new Date().toISOString(),
-    lastEventId: session.nextEventId - 1, lastTurnReason: session.lastTurnReason ?? null,
+    lastEventId: session.nextEventId - 1, ...terminalState(session),
     recentNotices: session.events.map((item) => item.data).filter((item) => item.type === "notice").slice(-5),
-    pending: session.pending ? { id: session.pending.id, kind: session.pending.kind, request: session.pending.payload } : null,
+    pending: pending ? { id: pending.id, kind: pending.kind, request: pending.payload } : null,
   };
 }
 
@@ -379,9 +415,18 @@ async function bootstrap(workspace: string): Promise<string> {
   } catch { /* Keep built-in thinking defaults. */ }
   void bootstrapMcp(workspace).catch((error) => console.warn(`[ccagent web] MCP: ${String(error)}`));
   void refreshActivePlugins(workspace).catch((error) => console.warn(`[ccagent web] Plugins: ${String(error)}`));
-  return (await readMergedStringSetting(workspace, "model").catch(() => undefined))
-    ?? (await readMergedStringSetting(workspace, "defaultModel").catch(() => undefined))
-    ?? DEFAULT_MODEL;
+  return workspaceDefaultModel(workspace);
+}
+
+async function workspaceDefaultModel(workspace: string): Promise<string> {
+  const configured = (await readMergedStringSetting(workspace, "model").catch(() => undefined))
+    ?? (await readMergedStringSetting(workspace, "defaultModel").catch(() => undefined));
+  if (configured && (configured !== envMain || localModelRuntime()?.main)) return configured;
+  const previous = localModelRuntime()?.previousMain;
+  if (previous) return previous;
+  const official = await readServiceConfiguration().catch(() => null);
+  const main = official?.routes.find(route => route.id === official.roles.main && route.service === "chat");
+  return main ? "ccagent:" + main.id : DEFAULT_MODEL;
 }
 
 export async function runWebWorker(args: string[]): Promise<void> {
@@ -441,6 +486,22 @@ export async function runWebWorker(args: string[]): Promise<void> {
     });
   }
 
+  function registerSession(session: WebSession): void {
+    session.engine.onModeChange(mode => {
+      publish(session, { type: "mode", mode });
+      const visible = session.interactions[0];
+      const approvals = session.interactions.filter(item => item.kind === "permission");
+      session.interactions = session.interactions.filter(item => item.kind === "question");
+      if (visible?.kind === "permission") {
+        publish(session, { type: "interaction_resolved", id: visible.id });
+        publishNextInteraction(session);
+      }
+      for (const approval of approvals) approval.recheckPermission();
+    });
+    sessions.set(session.id, session);
+    if (process.connected) process.send?.({ type: "ccagent:session-owned", sessionId: session.id }, () => {});
+  }
+
   async function openSession(id: string): Promise<WebSession> {
     if (deletedSessions.has(id)) throw new Error("Session not found");
     const existing = sessions.get(id);
@@ -450,11 +511,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
       if ((error as NodeJS.ErrnoException)?.code === "ENOENT" || (error instanceof Error && error.message === "No saved session found for this project.")) throw new Error("Session not found");
       throw error;
     });
+    const savedModel = restored.summary.model === envMain && !localModelRuntime()?.main ? effectiveModelHandle(model) : restored.summary.model;
     let session!: WebSession;
     const engine = new QueryEngine({
-      model: restored.summary.model,
+      model: savedModel,
       toolContext: {
         cwd: sessionWorkspace, sessionId: id,
+        recordExecutionEvent: observeExecution(() => session, createExecutionRecorder(sessionWorkspace, id)),
+        findUnresolvedExecutions: createExecutionReplayFence(sessionWorkspace, id),
+        get executionScope() { return session?.execution ? { turnId: session.execution.id, step: 0, agentSessionId: id } : undefined; },
         applicationProtection: true,
         onModelExport: (filePath, projectDirectory) => deliverModelFile(session, filePath, projectDirectory),
         onToolProgress: progress => publish(session, { type: "tool_progress", ...progress }),
@@ -468,20 +533,23 @@ export async function runWebWorker(args: string[]): Promise<void> {
       onPermissionRequest: (request) => waitForPermission(session, request),
     });
     session = {
-      id, model: restored.summary.model, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
-      restoredSnapshots: restored.fileHistorySnapshots,
+      id, model: savedModel, temporary: false, scheduled: false, team: await readSessionTeam(sessionWorkspace, id), engine, busy: false,
+      restoredSnapshots: restored.fileHistorySnapshots, lastTurn: restored.lastTurn,
       modelFiles: await modelFiles.list(id),
-      clients: new Set(), events: [], nextEventId: 1, persistenceUnavailable: false,
+      clients: new Set(), events: [], interactions: [], nextEventId: 1, persistenceUnavailable: false,
     };
     if (workspace !== sessionWorkspace || deletedSessions.has(id)) throw new Error("Session not found");
     const opened = sessions.get(id);
     if (opened) return opened;
-    sessions.set(id, session);
-    if (process.connected) process.send?.({ type: "ccagent:session-owned", sessionId: id }, () => {});
+    registerSession(session);
+    if (restored.unknownToolIds.length) publish(session, { type: "notice", tone: "error",
+      message: `上次执行中断，有 ${restored.unknownToolIds.length} 个工具结果未知。应用未重放这些操作；继续前请核对文件、目标应用或交易回执。` });
     return session;
   }
 
   async function createSession(mode?: PermissionMode, selectedModel = model, temporary = false, scheduled = false, team = "off"): Promise<WebSession> {
+    const local = localModelRuntime();
+    if (local && selectedModel === envMain) selectedModel = local.previousMain ?? (model === envMain ? DEFAULT_MODEL : model);
     await sessionTeamInstructions(team);
     const id = createSessionId();
     const now = new Date().toISOString();
@@ -495,10 +563,17 @@ export async function runWebWorker(args: string[]): Promise<void> {
       }
     }
     let session!: WebSession;
+    const journal = temporary ? createMemoryExecutionJournal() : {
+      recordExecutionEvent: createExecutionRecorder(workspace, id), findUnresolvedExecutions: createExecutionReplayFence(workspace, id),
+    };
     const engine = new QueryEngine({
       model: selectedModel,
+      maxTurns: scheduled ? MAX_TOOL_TURNS : undefined,
       toolContext: {
         cwd: workspace, sessionId: id, temporaryChat: temporary,
+        findUnresolvedExecutions: journal.findUnresolvedExecutions,
+        recordExecutionEvent: observeExecution(() => session, journal.recordExecutionEvent),
+        get executionScope() { return session?.execution ? { turnId: session.execution.id, step: 0, agentSessionId: id } : undefined; },
         applicationProtection: true,
         onModelExport: (filePath, projectDirectory) => deliverModelFile(session, filePath, projectDirectory),
         onToolProgress: progress => publish(session, { type: "tool_progress", ...progress }),
@@ -509,10 +584,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
       permissionSettings: permissions,
       onPermissionRequest: (request) => waitForPermission(session, request),
     });
-    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, restoredSnapshots: [], clients: new Set(), events: [], nextEventId: 1, persistenceUnavailable };
+    session = { id, model: selectedModel, temporary, scheduled, team, engine, busy: false, lastTurn: {}, restoredSnapshots: [], clients: new Set(), events: [], interactions: [], nextEventId: 1, persistenceUnavailable };
     if (!temporary) await saveSessionTeam(workspace, id, team);
-    sessions.set(id, session);
-    if (process.connected) process.send?.({ type: "ccagent:session-owned", sessionId: id }, () => {});
+    registerSession(session);
     if (persistenceUnavailable) publish(session, {
       type: "notice", tone: "error",
       message: "会话记录暂时无法写入。当前对话可以继续，但重启后新增内容无法恢复。请检查 .ccagent 会话目录的访问权限。",
@@ -540,20 +614,35 @@ export async function runWebWorker(args: string[]): Promise<void> {
 
   async function webModels() {
     const { profiles } = await loadProfiles(workspace);
-    const official = await readServiceConfiguration().catch(() => null);
-    return Object.values(profiles).map((profile) => ({
-      id: profile.id, label: profile.provider === "ollama" ? `Ollama · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
+    const local = localModelRuntime();
+    const official = local?.main ? null : await readServiceConfiguration().catch(() => null);
+    return Object.values(profiles).filter(profile => !local?.main || profile.id === envMain || profile.id === envVision).map((profile) => ({
+      id: profile.id, label: profile.id === envMain ? `本机配置 · ${profile.model}` : profile.provider === "ollama" ? `Ollama · ${profile.model}` : ({ deepseek: "DeepSeek", "qwen-plus": "Qwen Plus" } as Record<string, string>)[profile.id] || profile.id,
       model: profile.model, configured: true,
       // Keep auxiliary profiles available to tools and existing sessions, but
       // expose only the configured official main route in the chat picker.
-      mainModelSelectable: !profile.platformService || Boolean(official?.roles.main === profile.platformService
-        && official.routes.some(route => route.id === profile.platformService && route.service === "chat")),
+      mainModelSelectable: profile.id !== envVision && (!profile.platformService || Boolean(official?.roles.main === profile.platformService
+        && official.routes.some(route => route.id === profile.platformService && route.service === "chat"))),
       available: Boolean(profile.apiKey || profile.platformService) || Boolean(profile.baseURL && (profile.provider === "ollama" || /^(localhost|127\.0\.0\.1|\[::1\])$/.test(new URL(profile.baseURL).hostname))),
     }));
   }
 
   async function validateWebModel(id: string): Promise<boolean> {
-    return (await webModels()).some((item) => item.id === id && item.available);
+    return (await webModels()).some((item) => item.id === effectiveModelHandle(id) && item.available);
+  }
+
+  function publishModelSource(wasLocal: boolean) {
+    const local = Boolean(localModelRuntime()?.main);
+    if (local === wasLocal) return;
+    for (const session of sessions.values()) {
+      if (!local && session.model === envMain) {
+        const fallback = effectiveModelHandle(model);
+        session.engine.selectSessionModel(fallback);
+        session.model = fallback;
+      }
+      const state = session.engine.getState();
+      publish(session, { type: "model", model: state.model, source: state.modelSource });
+    }
   }
 
   const whiteboardAI = createWhiteboardAIManager({
@@ -622,8 +711,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
     // or the pending permission payload. Each worker belongs to one account.
     const owner = activeTurn ? sessions.get(activeTurn) : session.busy ? session : teamOwner ? sessions.get(teamOwner) : undefined;
     if (owner) {
-      const reason = owner.pending?.kind === "permission" ? "waiting_permission"
-        : owner.pending?.kind === "question" ? "waiting_question" : owner.busy ? "task_running" : "team_active";
+      const kind = owner.interactions[0]?.kind;
+      const reason = kind === "permission" ? "waiting_permission"
+        : kind === "question" ? "waiting_question" : owner.busy ? "task_running" : "team_active";
       const message = reason === "waiting_permission" ? "另一个任务正在等待工具授权，请查看该任务或停止后再发送。"
         : reason === "waiting_question" ? "另一个任务正在等待你的回答，请查看该任务或停止后再发送。"
         : reason === "team_active" ? "另一个对话的 Agent 团队仍在使用工作区，请先返回该对话结束团队。"
@@ -634,11 +724,27 @@ export async function runWebWorker(args: string[]): Promise<void> {
     return { error: "工作区或配置操作正在进行，请稍后再发送。", code: "TASK_BUSY", reason: "configuration_busy", activeSessionId: null, canInterrupt: false };
   }
 
-  async function runTurn(session: WebSession, input: string): Promise<boolean> {
+  async function runTurn(session: WebSession, input: string, queueMs = 0): Promise<boolean> {
     session.busy = true;
     activeTurn = session.id;
     publish(session, { type: "turn_started" });
     let succeeded = true;
+    let measured = false;
+    const turnTimings = () => measured ? session.engine.getTurnTimings() : undefined;
+    const finishTurn = async (reason: string) => {
+      // Local commands and failures outside the model loop can finish without an engine terminal event.
+      if (session.lastTurn.reason !== reason) {
+        const event = { phase: "web_turn_end" as const, id: randomUUID(), timestamp: new Date().toISOString(),
+          turnId: session.execution!.id, agentSessionId: session.id, step: 0, status: reason };
+        try {
+          await persistTranscript(session, { type: "execution", event });
+        } catch {
+          publish(session, { type: "notice", tone: "error", message: "本轮执行状态无法写入会话记录，重新打开后请核对执行结果。" });
+        }
+        session.lastTurn = projectTurnEvent(session.lastTurn, event, session.id);
+      }
+      publish(session, { type: "turn_complete", reason, timings: turnTimings() });
+    };
     try {
       await syncWebSecrets();
       session.engine.selectSessionTeam(session.team !== "off", await sessionTeamInstructions(session.team));
@@ -650,15 +756,18 @@ export async function runWebWorker(args: string[]): Promise<void> {
         await persistTranscript(session, {
           type: "message", timestamp: new Date().toISOString(), role: "user",
           message: { role: "user", content: input }, messageId,
+          executionScope: { turnId: session.execution!.id, agentSessionId: session.id, step: 0 },
         });
       }
       if (input) publish(session, { type: "user", text: input });
-      const run = session.engine.submitMessage(input);
+      const run = session.engine.submitMessage(input, queueMs);
+      measured = isTimedTurn(input);
       while (true) {
         const { value, done } = await run.next();
         if (done) {
-          succeeded = value.reason === undefined || value.reason === "completed";
-          publish(session, { type: "turn_complete", reason: value.reason ?? "completed" });
+          const reason = session.lastTurn.reason === "stopped_before_request" ? session.lastTurn.reason : value.reason ?? "completed";
+          succeeded = reason === "completed";
+          await finishTurn(reason);
           break;
         }
         const outgoing = summarizeEvent(value);
@@ -677,6 +786,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
             type: "message", timestamp: new Date().toISOString(),
             role: value.type === "assistant_message" ? "assistant" : "user",
             message: value.message,
+            ...(value.executionScope ? { executionScope: value.executionScope } : {}),
             ...(session.engine.getCurrentMessageId() ? { messageId: session.engine.getCurrentMessageId()! } : {}),
           });
         } else if (value.type === "tool_use_start" || value.type === "tool_use_done") {
@@ -694,7 +804,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
     } catch (error) {
       succeeded = false;
       publish(session, { type: "notice", tone: "error", message: error instanceof Error ? error.message : String(error) });
-      publish(session, { type: "turn_complete", reason: "error" });
+      await finishTurn("error");
     } finally {
       session.busy = false;
       activeTurn = null;
@@ -714,11 +824,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
       const due = await scheduleStore.claimDue(workspace);
       if (!due) return;
       try {
+        await refreshLocalModelRuntime(workspace);
         if (!(await validateWebModel(due.model))) throw new Error("Scheduled task model is unavailable");
         const session = await createSession(due.mode, due.model, false, true);
         await scheduleStore.recordResult(due.id, due.runId, { sessionId: session.id });
         activeTurn = session.id;
-        void runTurn(session, due.prompt).then((succeeded) => scheduleStore.recordResult(due.id, due.runId, {
+        void runTurn(session, due.prompt, Math.max(0, Date.now() - Date.parse(due.nextRunAt))).then((succeeded) => scheduleStore.recordResult(due.id, due.runId, {
           finished: true, ...(succeeded ? {} : { error: "任务执行失败，请检查结果对话。" }),
         })).catch((error) => console.warn(`[ccagent web] Scheduled task completion: ${String(error)}`));
       } catch (error) {
@@ -751,8 +862,15 @@ export async function runWebWorker(args: string[]): Promise<void> {
       // Other project processes may have saved account-level credentials.
       // Refresh only the generated credential namespace between turns; static
       // assets/status polling never contend on the credential transaction.
-      if (!activeTurn && !scheduleDispatching && !pluginMutationBusy && (req.method === "POST" || route === "/api/models"
-        || route.startsWith("/api/customize/") || route === "/api/whiteboards/design/config")) await syncWebSecrets();
+      if (!activeTurn && !scheduleDispatching && !pluginMutationBusy && !getActiveTeam() && !getRunningAsyncAgents().length &&
+        (req.method === "POST" || route === "/api/models" || route.startsWith("/api/sessions/")
+          || route.startsWith("/api/customize/") || route === "/api/whiteboards/design/config")) {
+        const wasLocal = Boolean(localModelRuntime()?.main);
+        await syncWebSecrets();
+        await refreshLocalModelRuntime(workspace);
+        model = await workspaceDefaultModel(workspace);
+        publishModelSource(wasLocal);
+      }
       // Polling the shared schedule file is a short transaction, not a running
       // user task. Wait for it before deciding whether a mutation must be blocked.
       if (schedulePoll && (req.method === "POST" || route === "/api/desktop/status")) {
@@ -763,18 +881,23 @@ export async function runWebWorker(args: string[]): Promise<void> {
         const owner = activeTurn ? sessions.get(activeTurn) : teamOwner ? sessions.get(teamOwner) : undefined;
         return json(res, 200, {
           busy: Boolean(activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length),
-          activeSessionId: owner?.id ?? null, pending: owner?.pending?.kind ?? null,
+          activeSessionId: owner?.id ?? null, pending: owner?.interactions[0]?.kind ?? null,
         });
       }
       if (route.startsWith("/api/customize/")) {
         const resource = route.slice("/api/customize/".length);
-        if (req.method === "GET") return json(res, 200, await handleCustomization(resource, "GET", {}, { workspace, defaultModel: model }));
+        if (req.method === "GET") return json(res, 200, await handleCustomization(resource, "GET", {}, { workspace, defaultModel: effectiveModelHandle(model) }));
         if (req.method === "POST") {
           if (activeTurn || scheduleDispatching || pluginMutationBusy) return json(res, 409, { error: "Wait for the active task or configuration operation" });
           pluginMutationBusy = true;
           try {
             const body = await readJson(req);
-            const result = await handleCustomization(resource, "POST", body, { workspace, defaultModel: model });
+            if (resource === "local-services" && typeof body.enabled === "boolean" && (getActiveTeam() || getRunningAsyncAgents().length)) {
+              return json(res, 409, { error: "请等待后台 Agent 或团队结束后切换模型来源。" });
+            }
+            const wasLocal = Boolean(localModelRuntime()?.main);
+            const result = await handleCustomization(resource, "POST", body, { workspace, defaultModel: effectiveModelHandle(model) });
+            if (resource === "local-services" && body.op === "preview") return json(res, 200, result);
             if (["agents", "local-skill"].includes(resource)) await refreshActivePlugins(workspace, { applyMcp: false });
             if (resource === "mcp") {
               const name = (result as { name: string }).name;
@@ -784,11 +907,12 @@ export async function runWebWorker(args: string[]): Promise<void> {
               void startMcpServer(name, config).catch(() => {});
             }
             if (resource === "teams") await bootstrapAgentTeams();
-            if (resource === "models" || resource === "settings" || resource === "official-services") {
+            if (resource === "models" || resource === "settings" || resource === "official-services" || resource === "local-services") {
               permissions = await loadPermissionSettings(workspace);
               const additional = await readTrustedStringArraySetting(workspace, "additionalDirectories");
               setAdditionalAllowedRoots(additional.map(directory => resolveSafePath(directory, workspace)));
-              model = (await readMergedStringSetting(workspace, "model")) ?? (await readMergedStringSetting(workspace, "defaultModel")) ?? model;
+              model = await workspaceDefaultModel(workspace);
+              publishModelSource(wasLocal);
               const sources = await loadSettingSources(workspace);
               configureThinkingDefaults({
                 alwaysThinkingEnabled: getScalarSetting<boolean>(sources, "alwaysThinkingEnabled", { predicate: (v) => typeof v === "boolean" }),
@@ -860,11 +984,16 @@ export async function runWebWorker(args: string[]): Promise<void> {
         try { return json(res, action === "create" ? 201 : 200, await handleWhiteboard(action, body, workspace)); }
         finally { if (mutating) pluginMutationBusy = false; }
       }
-      if (req.method === "GET" && route === "/api/models") return json(res, 200, { defaultModel: model, models: await webModels() });
+      if (req.method === "GET" && route === "/api/models") {
+        const local = localModelRuntime();
+        return json(res, 200, { defaultModel: effectiveModelHandle(model), localMode: Boolean(local), localMain: Boolean(local?.main), models: await webModels() });
+      }
       if (req.method === "GET" && route === "/api/composer-tools") {
         const commands = [
           { name: "init", description: "分析项目并生成项目说明", kind: "命令" },
           { name: "help", description: "查看可用命令", kind: "命令" },
+          { name: "billing", description: "查询本会话官方调用的账单回执", kind: "命令" },
+          { name: "timings", description: "查看最近一轮各阶段耗时", kind: "命令" },
           { name: "cost", description: "查看本次对话用量", kind: "命令" },
           ...getAllUserCommands().filter((item) => !isBuiltinCommandName(item.name)).map((item) => ({ name: item.name, description: item.description, kind: "自定义命令" })),
           ...(isAgentSkillsEnabled() ? getAllSkills().filter((item) => isSkillEnabled(item.name) && !isBuiltinCommandName(item.name)).map((item) => ({ name: item.name, description: item.description, kind: "技能" })) : []),
@@ -1033,6 +1162,17 @@ export async function runWebWorker(args: string[]): Promise<void> {
         });
       }
       if (req.method === "GET" && route === "/api/apps") return json(res, 200, await webAppsView(workspace));
+      if (req.method === "POST" && route === "/api/apps/ssh-node/test") {
+        if (activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length) return json(res, 409, { error: "请先等待当前任务、后台 Agent 或团队结束，再测试 SSH Node。" });
+        pluginMutationBusy = true;
+        try {
+          if (Object.keys(await readJson(req)).length) throw new Error("SSH Node 状态查询无需参数。");
+          const app = (await webAppsView(workspace)).apps.find(item => item.id === "ssh-node");
+          const entry = app?.state === "connected" && app.serverName ? getMcpRegistryEntry(app.serverName) : undefined;
+          if (entry?.connection.type !== "connected") throw new Error("请先安装并连接 SSH Node MCP。");
+          return json(res, 200, await runSshNodeWebTest(workspace, entry.tools));
+        } finally { pluginMutationBusy = false; }
+      }
       if (req.method === "POST" && route === "/api/apps/sketchup/test") {
         if (activeTurn || scheduleDispatching || pluginMutationBusy || getActiveTeam() || getRunningAsyncAgents().length) return json(res, 409, { error: "请先等待当前任务、后台 Agent 或团队结束，再测试 SketchUp。" });
         pluginMutationBusy = true;
@@ -1288,7 +1428,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
         }
         if (body.team !== undefined && typeof body.team !== "string") throw new Error("Invalid team selection.");
         const session = await createSession(mode as PermissionMode | undefined, requestedModel as string | undefined, body.temporary === true, false, typeof body.team === "string" ? body.team : "off");
-        return json(res, 201, { sessionId: session.id, model: session.model, temporary: session.temporary, team: session.team, snapshot: sessionSnapshot(session) });
+        return json(res, 201, { sessionId: session.id, model: session.engine.getState().model, temporary: session.temporary, team: session.team, snapshot: sessionSnapshot(session) });
       }
 
       const modelFileMatch = /^\/api\/sessions\/([0-9a-f-]{36})\/model-files\/([0-9a-f-]{36})\/open$/.exec(route);
@@ -1326,7 +1466,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           // A reconnect may outlive the bounded event buffer. Snapshot after replay so old starts cannot reset its clock.
           const serverTime = new Date().toISOString();
           res.write(`data: ${JSON.stringify({ type: "execution_state", timestamp: serverTime, serverTime,
-            ...(session.execution ? { turnId: session.execution.id } : {}), execution: session.execution ?? null })}\n\n`);
+            ...terminalState(session), ...(session.execution ? { turnId: session.execution.id } : {}), execution: session.execution ?? null })}\n\n`);
           session.clients.add(res);
           const heartbeat = setInterval(() => { if (!res.destroyed) res.write(": heartbeat\n\n"); }, 15000);
           req.on("close", () => { clearInterval(heartbeat); session.clients.delete(res); });
@@ -1335,6 +1475,9 @@ export async function runWebWorker(args: string[]): Promise<void> {
         if (req.method === "POST" && action === "messages") {
           const body = await readJson(req);
           if (sessions.get(session.id) !== session) return json(res, 404, { error: "聊天记录已删除或工作文件夹已切换。" });
+          if ("resumeTurnId" in body && (typeof body.resumeTurnId !== "string" || body.resumeTurnId !== terminalState(session).resumableTurnId)) {
+            return json(res, 409, { code: "STALE_RESUME", error: "任务状态已更新，正在重新载入执行记录。" });
+          }
           const input = typeof body.text === "string" ? body.text.trim() : "";
           if (!input || input.length > 50000) return json(res, 400, { error: "Message must be 1–50000 characters" });
           if (/^\/(resume|clear)\b/i.test(input)) return json(res, 400, { error: "Use the task list or New task button to switch conversations" });
@@ -1373,6 +1516,7 @@ export async function runWebWorker(args: string[]): Promise<void> {
           if (typeof selected !== "string" || !(await validateWebModel(selected))) {
             return json(res, 400, { error: "Model profile is not configured or available" });
           }
+          if (localModelRuntime()?.main) return json(res, 200, { model: session.engine.getState().model });
           session.engine.selectSessionModel(selected);
           session.model = selected;
           await persistTranscript(session, { type: "model_change", timestamp: new Date().toISOString(), model: selected });
@@ -1380,35 +1524,35 @@ export async function runWebWorker(args: string[]): Promise<void> {
           return json(res, 200, { model: selected });
         }
         if (req.method === "POST" && action === "mode") {
-          if (activeTurn || session.busy) return json(res, 409, { error: "Wait for the current task to finish" });
           const body = await readJson(req);
+          if (sessions.get(session.id) !== session) return json(res, 404, { error: "聊天记录已删除或工作文件夹已切换。" });
           if (body.mode !== "default" && body.mode !== "plan" && body.mode !== "auto" && body.mode !== "full") return json(res, 400, { error: "Invalid permission mode" });
           session.engine.selectSessionPermissionMode(body.mode);
-          publish(session, { type: "mode", mode: body.mode });
           return json(res, 200, { mode: body.mode });
         }
         if (req.method === "POST" && action === "interrupt") {
-          if (session.pending) {
-            session.pending.resolve(session.pending.kind === "permission" ? "deny" as never : null as never);
-            session.pending = undefined;
+          for (const pending of session.interactions.splice(0)) {
+            if (pending.kind === "permission") pending.resolve("deny");
+            else pending.resolve(null);
           }
           const interrupted = session.engine.interrupt();
           return json(res, 200, { interrupted });
         }
         if (req.method === "POST" && action === "respond") {
           const body = await readJson(req);
-          const pending = session.pending;
+          const pending = session.interactions[0];
           if (!pending || body.id !== pending.id) return json(res, 409, { error: "No matching request" });
           if (pending.kind === "permission") {
             if (body.decision !== "allow_once" && body.decision !== "deny") return json(res, 400, { error: "Invalid decision" });
-            pending.resolve(body.decision as never);
+            pending.resolve(body.decision);
           } else {
             const answers = body.answers;
             if (answers !== null && (!answers || typeof answers !== "object" || Array.isArray(answers))) return json(res, 400, { error: "Invalid answers" });
-            pending.resolve((answers === null ? null : { answers }) as never);
+            pending.resolve(answers === null ? null : { answers: answers as UserQuestionResponse["answers"] });
           }
-          session.pending = undefined;
+          session.interactions.shift();
           publish(session, { type: "interaction_resolved", id: pending.id });
+          publishNextInteraction(session);
           return json(res, 200, { ok: true });
         }
       }

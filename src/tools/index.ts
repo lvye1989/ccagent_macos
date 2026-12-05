@@ -27,6 +27,8 @@ import { classicWordsTool } from "./classicWordsTool.js";
 import { listMcpResourcesTool } from "./listMcpResourcesTool.js";
 import { readMcpResourceTool } from "./readMcpResourceTool.js";
 import { powerShellTool } from "./powerShellTool.js";
+import { powerpointReviewTool } from "./powerpointReviewTool.js";
+import { inspectPowerPointTool, composePowerPointTool } from "./powerpointComposeTools.js";
 import { browserSearchTool } from "./browserSearchTool.js";
 import {
   computerActionGroupTool,
@@ -78,6 +80,9 @@ const BUILTIN_TOOLS: Tool[] = [
   grepTool,
   bashTool,
   powerShellTool,
+  powerpointReviewTool,
+  inspectPowerPointTool,
+  composePowerPointTool,
   browserSearchTool,
   computerObserveTool,
   computerActionGroupTool,

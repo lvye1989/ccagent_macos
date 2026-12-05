@@ -51,13 +51,20 @@ try {
   const oldDir = path.join(process.env.CCAGENT_HOME!, "skills", LEGACY_AUDIO_SKILL_NAME);
   const newDir = path.join(process.env.CCAGENT_HOME!, "skills", AUDIO_SKILL_NAME);
   const legacy = AUDIO_SKILL_MARKDOWN.replace("name: read-audio", "name: read_audio.skill") + "\nUser legacy customization.\n";
-  await fs.mkdir(path.join(oldDir, "references"), { recursive: true });
-  const outsideSkill = path.join(root, "outside-SKILL.md");
+  const outsideDir = path.join(root, "outside-skill");
+  const outsideSkill = path.join(outsideDir, "SKILL.md");
+  await fs.mkdir(outsideDir);
   await fs.writeFile(outsideSkill, legacy);
-  await fs.symlink(outsideSkill, path.join(oldDir, "SKILL.md"));
+  await fs.mkdir(path.dirname(oldDir), { recursive: true });
+  if (process.platform === "win32") await fs.symlink(outsideDir, oldDir, "junction");
+  else {
+    await fs.mkdir(oldDir);
+    await fs.symlink(outsideSkill, path.join(oldDir, "SKILL.md"));
+  }
   check((await ensureBuiltinSkills()).some((warning) => warning.includes("symlinked")) && await fs.readFile(outsideSkill, "utf8") === legacy
     && !await fs.stat(newDir).then(() => true).catch(() => false), "Migration refuses a symlinked definition without modifying its external target");
-  await fs.unlink(path.join(oldDir, "SKILL.md"));
+  await fs.unlink(process.platform === "win32" ? oldDir : path.join(oldDir, "SKILL.md"));
+  await fs.mkdir(path.join(oldDir, "references"), { recursive: true });
   await fs.writeFile(path.join(oldDir, "SKILL.md"), legacy);
   await fs.writeFile(path.join(oldDir, "references", "custom.txt"), "Keep this resource");
   await fs.writeFile(settingsPath, JSON.stringify({ agentSkills: true, unrelated: "keep", skillStates: { [LEGACY_AUDIO_SKILL_NAME]: "close" } }));
@@ -108,7 +115,7 @@ try {
   check(!(await readAudioAsBlock(large)).ok, "Oversized audio is rejected before base64 encoding or provider calls");
   const empty = path.join(root, "empty.wav"); await fs.writeFile(empty, "");
   check(!(await readAudioAsBlock(empty)).ok && !(await readAudioAsBlock(path.join(root, "missing.wav"))).ok, "Empty and missing recordings produce clear local errors");
-  await fs.symlink(os.tmpdir(), path.join(root, "outside"));
+  await fs.symlink(os.tmpdir(), path.join(root, "outside"), process.platform === "win32" ? "junction" : "dir");
   check((await buildUserMessageContent("Read @outside/unapproved.wav", root)).errors.some((e) => e.includes("outside")), "Typed audio references cannot escape allowed roots through symlinks");
 
   if (process.platform === "darwin") {

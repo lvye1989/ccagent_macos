@@ -29,7 +29,7 @@
  * The only way to stop a background agent is `kill(agentId)`.
  */
 
-import type { AgentRunResult } from "../agents/types.js";
+import { agentRunFailure, type AgentRunResult } from "../agents/types.js";
 
 export type AsyncAgentStatus = "running" | "completed" | "failed" | "killed";
 
@@ -163,13 +163,12 @@ export function completeAsyncAgent(
 ): void {
   const cur = entries.get(agentId);
   if (!cur) return;
+  const failure = agentRunFailure(result);
   const next: AsyncAgentEntry = {
     ...cur,
-    status: result.reason === "model_error" ? "failed" : "completed",
+    status: failure ? "failed" : "completed",
     finalText: result.finalText,
-    ...(result.reason === "model_error"
-      ? { error: result.modelError ?? "The model request failed before completion." }
-      : {}),
+    ...(failure ? { error: failure } : {}),
     durationMs: result.totalDurationMs,
     totalTokens: result.totalTokens,
     inputTokens: result.inputTokens,

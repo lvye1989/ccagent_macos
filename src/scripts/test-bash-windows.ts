@@ -160,12 +160,14 @@ async function main(): Promise<void> {
 
     if (process.platform === "win32") {
       const pidPath = path.join(tmp, "child.pid").replace(/\\/g, "/");
-      const childScript = `require("fs").writeFileSync("${pidPath}",String(process.pid));setInterval(()=>{},1000)`;
+      // Let Git Bash finish starting the native child before the timeout tests tree cleanup.
+      const childScript = `require("fs").writeFileSync("${pidPath}",String(process.pid));setTimeout(()=>{},8000)`;
       const timedOut = await bashTool.call(
-        { command: `node -e ${shellQuote(childScript)}`, timeout: 300 },
+        { command: `node -e ${shellQuote(childScript)}`, timeout: 2_000 },
         { cwd: tmp },
       );
       assert(timedOut.isError === true, "Bash timeout returns an error");
+      assert(timedOut.executionOutcome === "unknown", "Bash timeout retains an uncertain external-effect outcome");
       const childPid = Number(await fs.readFile(path.join(tmp, "child.pid"), "utf8"));
       await new Promise((resolve) => setTimeout(resolve, 100));
       let childAlive = false;
@@ -233,7 +235,7 @@ async function main(): Promise<void> {
     if (savedRg === undefined) delete process.env.CCAGENT_RG;
     else process.env.CCAGENT_RG = savedRg;
   } finally {
-    await fs.rm(tmp, { recursive: true, force: true });
+    await fs.rm(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
   }
 
   const externalPath = process.argv[2];

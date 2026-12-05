@@ -23,8 +23,10 @@ assert.match(reportArgument, /^[a-z0-9._-]+\.json$/i, "Report is a filename unde
 const parent = await fs.realpath(os.tmpdir());
 const temporary = await fs.realpath(await fs.mkdtemp(path.join(parent, "ccagent-runtime-parity-")));
 const workspace = path.join(temporary, "workspace"), platformBase = path.join(temporary, "profile");
+const checklistLength = 100;
 await fs.mkdir(workspace);
 await fs.writeFile(path.join(workspace, "evidence.txt"), "SHARED_RUNTIME_EVIDENCE\n");
+await fs.writeFile(path.join(workspace, "checklist.txt"), Array.from({ length: checklistLength }, (_, index) => `CHECK_${index + 1}_OK`).join("\n"));
 await fs.writeFile(path.join(workspace, "long-evidence.txt"), "LONG_EVIDENCE " + "x".repeat(80_000));
 const account = await startAccountFixture(platformBase);
 const home = accountHome(platformBase, account.users[0]!.id); await fs.mkdir(home, { recursive: true });
@@ -43,7 +45,7 @@ const supplier = createServer(async (request, response) => {
     const caseId = [...history.matchAll(/BENCH:([a-z0-9-]+)/g)].at(-1)?.[1];
     assert.ok(caseId, "Every fixture request belongs to an explicit case");
     const previous = group(caseId), mainCount = previous.filter(value => !value.summary && !value.discovery).length;
-    const results = body.messages.filter((message: any) => message.role === "tool").map((message: any) => String(message.content));
+    const results = body.messages.filter((message: any) => message.role === "tool").map((message: any) => String(message.content)).filter((content: string) => !content.includes('"type":"tool_discovery"'));
     const capture: Capture = { caseId, summary, at: performance.now(), firstToken: 0, results, requestBytes: Buffer.byteLength(raw) }; captures.push(capture);
     let tool: { name: string; args: object } | undefined;
     let text = "FINISHED:" + caseId;
@@ -56,8 +58,21 @@ const supplier = createServer(async (request, response) => {
       assert.match(history, /FINISHED:web-tools-continuity/);
       text = "FOLLOWUP_CONFIRMED_HISTORY";
     } else if (caseId.includes("chain")) {
-      if (mainCount < 18) tool = { name: "Read", args: { file_path: mainCount === 5 ? "missing-fixture.txt" : "evidence.txt" } };
-      else { assert.equal(mainCount, 18); assert.equal(results.length, 18); assert.match(results[5]!, /File not found/); assert.match(results.at(-1)!, /SHARED_RUNTIME_EVIDENCE/); }
+      assert.equal(results.length, mainCount, "Every continuation must include exactly one result from each previous request");
+      const artifact = caseId + ".txt";
+      if (mainCount === 49) {
+        assert.match(results.at(-1)!, /CHECK_49_OK/);
+        tool = { name: "Write", args: { file_path: artifact, content: "VERIFIED_INVARIANT_42" } };
+      } else if (mainCount < checklistLength) {
+        tool = { name: "Read", args: { file_path: mainCount === 5 ? "missing-fixture.txt" : "checklist.txt", offset: mainCount + 1, limit: 1 } };
+      } else if (mainCount === checklistLength) {
+        assert.match(results[5]!, /File not found/);
+        assert.match(results.at(-1)!, /CHECK_100_OK/);
+        tool = { name: "Read", args: { file_path: artifact } };
+      } else {
+        assert.equal(mainCount, checklistLength + 1, "Stop issuing requests after the verified delivery");
+        assert.match(results.at(-1)!, /VERIFIED_INVARIANT_42/);
+      }
     } else if (caseId.includes("tools") || caseId.includes("long") || caseId.includes("reconnect")) {
       if (mainCount === 0) tool = { name: "Read", args: { file_path: caseId.includes("long") ? "long-evidence.txt" : "evidence.txt" } };
       else if (mainCount === 1) {
@@ -120,9 +135,9 @@ async function startWeb(port: number) {
   let ready = false; for (let attempt = 0; attempt < 150; attempt++) { assert.equal(web.exitCode, null, webLogs); try { if ((await fetch(origin + "/api/health", { signal: AbortSignal.timeout(500) })).ok) { ready = true; break; } } catch {} await pause(100); }
   assert.ok(ready, webLogs); return Math.round(performance.now() - startup);
 }
-async function feed(id: string, after = 0) {
+async function feed(id: string, after = 0, timeoutMs = 30_000) {
   const controller = new AbortController();
-  const response = await fetch(`${origin}/api/sessions/${id}/events`, { headers: { cookie, "Last-Event-ID": String(after) }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]) });
+  const response = await fetch(`${origin}/api/sessions/${id}/events`, { headers: { cookie, "Last-Event-ID": String(after) }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeoutMs)]) });
   assert.equal(response.status, 200);
   const reader = response.body!.getReader(), decoder = new TextDecoder(); let buffer = "", lastId = after;
   const value = { lastId: () => lastId, async close() { controller.abort(); await reader.cancel().catch(() => {}); }, async next(): Promise<WebEvent> {
@@ -144,14 +159,14 @@ async function cliCase(caseId: string) {
   child.stdout!.on("data", bytes => { output += String(bytes); pending += String(bytes); while (pending.includes("\n")) { const end = pending.indexOf("\n"), line = pending.slice(0, end).trim(); pending = pending.slice(end + 1); if (!line) continue; const value = JSON.parse(line); lines.push(value); firstEvent ||= performance.now(); if (value.type === "assistant" && value.message.content.some((block: any) => block.type === "text")) firstAssistant ||= performance.now(); } });
   child.stderr!.on("data", bytes => error = (error + String(bytes)).slice(-12_000));
   const exited = new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject); });
-  const timer = setTimeout(() => child.kill(), 45_000);
+  const timer = setTimeout(() => child.kill(), caseId.includes("chain") ? 120_000 : 45_000);
   try { assert.equal(await exited, 0, error + "\n" + output.slice(-2000)); } finally { clearTimeout(timer); }
   const last = lines.at(-1); assert.equal(last?.is_error, false); assert.equal(last.result, "FINISHED:" + caseId);
   metric("cli", caseId, started, firstEvent, firstAssistant, performance.now()); return lines;
 }
 async function webCase(caseId: string, existing?: string, reconnect = false) {
   const id: string = existing ?? (await request("/api/sessions", { model: "runtime-fixture", mode: "full", team: "off" })).sessionId;
-  let stream = await feed(id, existing ? (await request(`/api/sessions/${id}`)).lastEventId : 0);
+  let stream = await feed(id, existing ? (await request(`/api/sessions/${id}`)).lastEventId : 0, caseId.includes("chain") ? 120_000 : undefined);
   await stream.next(); // initial execution snapshot is connection setup, not task latency.
   const started = performance.now(); await request(`/api/sessions/${id}/messages`, { text: "BENCH:" + caseId + " preserve INVARIANT_42" });
   let firstEvent = 0, firstAssistant = 0, output = "", reconnectCount = 0; const events: WebEvent[] = [];
@@ -176,7 +191,12 @@ async function webCase(caseId: string, existing?: string, reconnect = false) {
   }
   const completed = performance.now(), state = await request(`/api/sessions/${id}`); assert.equal(state.busy, false); assert.equal(state.pending, null);
   if (caseId.includes("followup")) assert.equal(output, "FOLLOWUP_CONFIRMED_HISTORY"); else assert.equal(output, "FINISHED:" + caseId);
-  if (caseId.includes("chain")) { assert.equal(state.execution.tools.length, 18); assert.equal(state.execution.tools.filter((tool: any) => tool.isError).length, 1); }
+  if (caseId.includes("chain")) {
+    assert.equal(events.filter(event => event.type === "turn_started").length, 1);
+    assert.equal(state.execution.tools.length, checklistLength + 2);
+    assert.equal(state.execution.tools.filter((tool: any) => tool.isError).length, 1);
+    assert.deepEqual(events.filter(event => event.type === "tool_done" && event.name === "Write").map(event => event.id), [`${caseId}-50`]);
+  }
   else if (!caseId.includes("simple") && !caseId.includes("followup")) { assert.deepEqual(state.execution.tools.map((tool: any) => tool.name), ["Read", "ToolSearch", "Write", "Read"]); assert.ok(state.execution.tools.every((tool: any) => tool.isError === false)); }
   metric("web", caseId, started, firstEvent, firstAssistant, completed); await stream.close(); return { id, state, events, reconnectCount };
 }
@@ -196,9 +216,16 @@ try {
   for (const id of ["cli-tools-continuity", "web-tools-continuity"]) { assert.equal(group(id).length, 5); assert.equal(group(id).filter(value => value.summary).length, 0); assert.equal(await fs.readFile(path.join(workspace, id + ".txt"), "utf8"), "PERSISTED_INVARIANT_42"); }
   const cliResults = cliTools.filter(value => value.type === "user").flatMap(value => value.message.content).filter((value: any) => value.type === "tool_result"); assert.equal(cliResults.length, 4); assert.ok(cliResults.every((value: any) => !value.is_error));
   pass("Read → Write → Read executes once per step in both compiled entrypoints; authoritative 16K input does not cause false summarization");
-  await cliCase("cli-chain-continuity"); await webCase("web-chain-continuity");
-  for (const id of ["cli-chain-continuity", "web-chain-continuity"]) { assert.equal(group(id).length, 19); assert.equal(group(id).filter(value => value.summary).length, 0); }
-  pass("18 consecutive tool rounds in both entrypoints survive one real missing-file error and finish without an extra user Continue message");
+  const cliChain = await cliCase("cli-chain-continuity"); await webCase("web-chain-continuity");
+  const chainResults = cliChain.filter(value => value.type === "user").flatMap(value => value.message.content).filter((block: any) => block.type === "tool_result");
+  assert.equal(new Set(chainResults.map(block => block.tool_use_id)).size, checklistLength + 2);
+  assert.equal(chainResults.length, checklistLength + 2);
+  for (const id of ["cli-chain-continuity", "web-chain-continuity"]) {
+    assert.equal(group(id).length, checklistLength + 3);
+    assert.equal(group(id).filter(value => value.summary).length, 0);
+    assert.equal(await fs.readFile(path.join(workspace, id + ".txt"), "utf8"), "VERIFIED_INVARIANT_42");
+  }
+  pass("One submitted CLI/Web task loads Write, verifies the artifact, and completes a 100-item chain without a second submission or repeated tool calls");
   await webCase("web-followup-continuity", webTools.id); assert.equal(group("web-followup-continuity").length, 1);
   pass("same Web session follows up with original evidence, prior final answer and exact task invariant retained");
   const reconnected = await webCase("web-reconnect-continuity", undefined, true); assert.equal(reconnected.reconnectCount, 1); assert.equal(group("web-reconnect-continuity").length, 5);

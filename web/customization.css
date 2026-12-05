@@ -50,6 +50,21 @@
 .power-settings-toggle[aria-checked="true"]::before { background: #318361; }
 .power-settings-toggle:disabled { opacity: .65; cursor: wait; }
 .settings-empty { padding: 28px 0; color: #92949e; font-size: 13px; line-height: 1.7; }
+.local-service-list { max-width: 640px; margin-top: 26px; }
+.local-mode-heading { margin: 0 0 10px; font-size: 17px; }
+.local-source-file { overflow-wrap: anywhere; }
+.local-source-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+.local-source-actions button { margin-top: 0; }
+.local-source-advanced { margin-top: 10px; color: #686b77; font-size: 13px; }
+.local-source-advanced summary { cursor: pointer; }
+.local-service-list h2 { font-size: 17px; }
+.local-service-list > p, .local-service { overflow-wrap: anywhere; }
+.local-service { padding: 12px 0; border-bottom: 1px solid #ececf0; }
+.local-service h3 { margin: 0; font-size: 14px; }
+.local-service h3 small { margin-left: 10px; font-size: 12px; font-weight: 400; color: #686b77; }
+.local-service p { margin: 5px 0; font-size: 13px; }
+.local-service .settings-secondary { margin-top: 10px; }
+.local-service-clear { border: 0; background: transparent; color: #5d6471; text-decoration: underline; font: inherit; font-size: 12px; padding: 0; cursor: pointer; }
 .team-card { border: 1px solid #e9eaf0; border-radius: 14px; padding: 23px; margin: 18px 0; }.team-card h2 { font-size: 16px; margin: 0 0 9px; }.team-card p { color: #858791; font-size: 13px; line-height: 1.6; }
 .team-roles { display: flex; flex-wrap: wrap; gap: 7px; margin: 18px 0; }.team-roles span { background: #f2f4f8; color: #67758d; border-radius: 6px; padding: 5px 10px; font-size: 11px; }
 .team-role-row { padding: 14px 18px; margin: 12px 0; background: #fafbfc; border: 1px solid #e9ecf1; border-radius: 10px; }.editor-remove { border: 0; background: transparent; color: #ae7777; font-size: 11px; cursor: pointer; }

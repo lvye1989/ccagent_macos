@@ -15,6 +15,7 @@ test('real Supabase: migrations, email auth, permissions, keys and transactional
   const { createKey, listKeys, revokeKey, requireServiceIdentity } = await import('../src/core/keys');
   const { postLedger, walletFor, authorizeUsage, finishUsage } = await import('../src/core/wallet');
   const { GET: authGet, POST: authPost } = await import('../src/app/api/auth/[...all]/route');
+  const { GET: keysGet, PATCH: keysPatch } = await import('../src/app/api/account/keys/route');
   const sent: { to: string; url: string; kind: string }[] = [];
   const auth = createAuthentication({ db: database().db, origin: process.env.AUTH_URL, secret: process.env.AUTH_SECRET, deliverMail: async message => { sent.push(message); } });
   const origin = process.env.AUTH_URL;
@@ -92,6 +93,38 @@ test('real Supabase: migrations, email auth, permissions, keys and transactional
       assert.equal((await requireServiceIdentity(paidRequest(cookieA, keyA.secret))).keyId, keyA.key.id);
       await revokeKey(b, keyB.key.id);
       await assert.rejects(() => requireServiceIdentity(paidRequest(cookieB, keyB.secret)), { status: 403 });
+    });
+    await t.test('a signed-in owner can rename active and revoked keys without changing their credentials or limits', async () => {
+      const url = `${origin}/api/account/keys`;
+      const rename = (body: unknown, cookie?: string, requestOrigin = origin) => keysPatch(new Request(url, {
+        method: 'PATCH', headers: { origin: requestOrigin, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+        body: JSON.stringify(body),
+      }));
+      const id = keyA.key.id, name = '办公电脑';
+      const [before] = await database().db.select().from(tables.apiKeys).where(eq(tables.apiKeys.id, id));
+      assert.equal((await rename({ id, name })).status, 401);
+      assert.equal((await rename({ id, name }, cookieB)).status, 404);
+      assert.equal((await rename({ id, name }, cookieA, 'https://other.example.invalid')).status, 403);
+      for (const body of [{ id, name: ' ' }, { id, name: 'a'.repeat(81) }, { id, name, enabled: false }]) {
+        assert.equal((await rename(body, cookieA)).status, 400);
+      }
+      const renamed = await rename({ id, name: ` ${name} ` }, cookieA);
+      assert.equal(renamed.status, 200);
+      assert.deepEqual(await renamed.json(), { key: { id, name } });
+      const listed = await keysGet(new Request(url, { headers: { cookie: cookieA } }));
+      assert.equal(listed.status, 200);
+      assert.equal((await listed.json()).keys.find((key: { id: string }) => key.id === id)?.name, name);
+      const [after] = await database().db.select().from(tables.apiKeys).where(eq(tables.apiKeys.id, id));
+      assert.deepEqual(after, { ...before, name });
+
+      const { key: revoked } = await createKey(a, '旧设备');
+      await revokeKey(a, revoked.id);
+      const renamedRevoked = await rename({ id: revoked.id, name: '旧设备（已归档）' }, cookieA);
+      assert.equal(renamedRevoked.status, 200);
+      const [archived] = await database().db.select().from(tables.apiKeys).where(eq(tables.apiKeys.id, revoked.id));
+      assert.equal(archived.name, '旧设备（已归档）');
+      assert.equal(archived.enabled, false);
+      assert.ok(archived.revokedAt);
     });
     const routeId = randomUUID();
     await database().db.insert(tables.routes).values({ id: routeId, name: 'test route', service: 'chat', protocol: 'openai', provider: 'fixture',

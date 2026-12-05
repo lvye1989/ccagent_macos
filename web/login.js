@@ -30,16 +30,10 @@ function setMode(next) {
   document.querySelectorAll('[data-mode]').forEach(button => { if (button.dataset.mode === mode) button.setAttribute('aria-current', 'page'); else button.removeAttribute('aria-current'); });
 }
 function setBusy(value) { busy = value; document.querySelectorAll('form input, form button, .tabs button, .form-links button').forEach(control => { control.disabled = value; }); }
-function connectionConfig(config) { const origin = typeof config.origin === 'string' ? config.origin : ''; $('service-origin').textContent = origin || '官方账户服务'; $('server').value = origin; }
 document.querySelectorAll('[data-mode]').forEach(button => button.addEventListener('click', () => setMode(button.dataset.mode)));
 $('forgot').addEventListener('click', () => setMode('forgot')); $('back-login').addEventListener('click', () => setMode('login'));
 $('email').addEventListener('input', () => { verificationOption(); });
 $('show-password').addEventListener('click', () => { const show = $('password').type === 'password'; $('password').type = show ? 'text' : 'password'; $('show-password').textContent = show ? '隐藏' : '显示'; $('show-password').setAttribute('aria-label', show ? '隐藏密码' : '显示密码'); });
-$('setup-form').addEventListener('submit', async event => {
-  event.preventDefault(); if (busy) return; interactionRevision++; setBusy(true); message('正在连接…');
-  try { const config = await api('setup', { origin: $('server').value.trim() }); connectionConfig(config); $('connection-settings').open = false; $('password').value = ''; verificationOption(); message('账户服务连接设置已保存，请登录。'); }
-  catch (error) { message(error.message, true); } finally { setBusy(false); }
-});
 $('resend-verification').addEventListener('click', async () => {
   if (busy || !verificationEmail) return;
   const email = $('email').value.trim();
@@ -62,7 +56,6 @@ $('account-form').addEventListener('submit', async event => {
 try {
   const revision = interactionRevision, config = await api('config');
   if (revision === interactionRevision) {
-    connectionConfig(config);
     if (config.configured === false) message('账户服务尚未就绪，请稍后重试登录。', true);
     else { try { await api('status'); if (revision === interactionRevision) window.location.replace('/'); } catch (error) { if (revision === interactionRevision && error.status !== 401) { message(error.message, true); if (['email_not_verified', 'account_exists'].includes(error.code)) verificationOption($('email').value.trim()); } } }
   }

@@ -12,11 +12,12 @@ import { formatTeamSystemReminder } from "../agents/teamPromptInjection.js";
 import { getEnabledAgents } from "../agents/registry.js";
 import { getActiveOutputStyleConfig } from "../styles/registry.js";
 import { readMergedStringSetting } from "../utils/settings.js";
-import { getToolTempRoot } from "../utils/paths.js";
+import { getToolTempRoot, taskScratchScope } from "../utils/paths.js";
 import { formatRuntimeState, type RuntimeEnvironmentContext } from "./runtimeContext.js";
 export type { RuntimeEnvironmentContext } from "./runtimeContext.js";
 import { APPLICATION_PROTECTION_GUIDANCE, DESIGN_WORKFLOW_GUIDANCE } from "./designGuidance.js";
 import { MODEL_IDENTITY_GUIDANCE } from "./modelIdentity.js";
+import { mentionsPresentation } from "./powerpoint.js";
 import {
   BROWSER_SEARCH_FAST_PATH_GUIDANCE,
   COMPUTER_USE_BROWSER_FAST_PATH_GUIDANCE,
@@ -36,6 +37,7 @@ export interface BuildSystemPromptOptions {
   environmentContext?: RuntimeEnvironmentContext;
   /** The main conversation delivers date/Git changes as append-only messages. */
   runtimeStateInMessages?: boolean;
+  presentationTask?: boolean;
   temporaryChat?: boolean;
   agentTeamsAllowed?: boolean;
   applicationProtection?: boolean;
@@ -78,22 +80,17 @@ function getStaticPromptSections(keepCodingInstructions: boolean): string[] {
 }
 
 async function getGitContext(cwd: string): Promise<Pick<RuntimeEnvironmentContext, "gitBranch" | "gitStatus" | "gitRecentCommit">> {
-  try {
-    const [branchResult, statusResult, logResult] = await Promise.all([
-      execFileAsync("git", ["rev-parse", "--abbrev-ref", "HEAD"], { cwd, maxBuffer: 32 * 1024 }),
-      execFileAsync("git", ["status", "--short"], { cwd, maxBuffer: 64 * 1024 }),
-      execFileAsync("git", ["log", "-1", "--pretty=format:%h %s"], { cwd, maxBuffer: 32 * 1024 }),
-    ]);
-
-    const status = statusResult.stdout.trim();
-    return {
-      gitBranch: branchResult.stdout.trim(),
-      gitStatus: status || "clean",
-      gitRecentCommit: logResult.stdout.trim() || undefined,
-    };
-  } catch {
-    return {};
-  }
+  // Await every child even when one probe fails. Windows holds the working
+  // directory while a git process is alive, including in non-repositories.
+  const run = (args: string[], maxBuffer: number) =>
+    execFileAsync("git", args, { cwd, maxBuffer, windowsHide: true }).then(r => r.stdout.trim(), () => undefined);
+  const [branch, status, commit] = await Promise.all([
+    run(["rev-parse", "--abbrev-ref", "HEAD"], 32 * 1024),
+    run(["status", "--short"], 64 * 1024),
+    run(["log", "-1", "--pretty=format:%h %s"], 32 * 1024),
+  ]);
+  if (branch === undefined || status === undefined || commit === undefined) return {};
+  return { gitBranch: branch, gitStatus: status || "clean", gitRecentCommit: commit || undefined };
 }
 
 export async function getRuntimeEnvironmentContext(cwd: string): Promise<RuntimeEnvironmentContext> {
@@ -111,10 +108,17 @@ export async function getRuntimeEnvironmentContext(cwd: string): Promise<Runtime
 }
 
 function formatEnvironmentContext(context: RuntimeEnvironmentContext, includeRuntimeState: boolean): string {
+  const hasTaskScratch = Boolean(taskScratchScope.getStore());
   const lines = [
     "Environment:",
     "- Current working directory: " + context.cwd,
-    "- CCAGENT temporary directory: " + context.toolTempRoot + " (shell TEMP/TMP/TMPDIR; readable by file tools)",
+    hasTaskScratch && !includeRuntimeState
+      ? "- CCAGENT temporary directory: use the shell TEMP/TMP/TMPDIR path, which file tools can read."
+      : "- CCAGENT temporary directory: " + context.toolTempRoot + " (shell TEMP/TMP/TMPDIR; readable by file tools)",
+    ...(hasTaskScratch ? [
+      "- Create intermediate scripts, trial exports, render previews for verification, and diagnostics in the task temporary directory. CCAGENT cleans it after delivery.",
+      "- Save requested deliverables, their required assets, and sources the user wants to keep in the workspace. Verify and link the final files. Leave pre-existing project files where they are. Do not sweep the workspace or move its files into a temporary directory for cleanup.",
+    ] : []),
     "- Operating system: " + context.os,
   ];
   if (includeRuntimeState) lines.push(formatRuntimeState(context));
@@ -206,6 +210,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions): Prom
     skillsReminder,
     agentsReminder,
     teamReminder,
+    ...((options.presentationTask ?? mentionsPresentation(options.userQuery)) ? [
+      "Editable PowerPoint work: start with InspectPowerPoint. When the inspected outline matches the source requested for an expansion, use ComposePowerPoint next. It preserves original slides and uses their colors and font. For titles, lists, columns and steps, pass the requested new slides together with their original after_page positions and exact wording in one call. The built-in renderer handles slide geometry, so this path needs no generator script or Python/Node setup. Use the custom authoring workflow when explicitly requested or when a required chart, graphic or special layout exceeds these layouts.",
+      ...(process.platform === "win32" ? ["Check specified order and wording against InspectPowerPoint when needed. Use ReviewPowerPoint for previews, layout checks and exports. Keep one workspace .pptx path across revisions. Fix a reported overflowing editable box with ComposePowerPoint text_box_edits using the reviewed SHA, page, shape ID and required dimensions in points. A finished build goes to final with output_path for a requested PDF in the same call. When final confirms the exact revision and PDF and content requirements are met, link the files and finish."] : []),
+    ] : []),
     // Place low-frequency/volatile environment fields after reusable content
     // even for standalone prompt dumps and other callers without conversation state.
     formatEnvironmentContext(environmentContext, !options.runtimeStateInMessages),

@@ -35,6 +35,8 @@
 
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { resolveBashExecutable } from "../utils/bashExecutable.js";
+import { terminateProcessTree } from "../utils/subprocess.js";
 import type {
   HookCommand,
   HookEvent,
@@ -76,7 +78,7 @@ async function runShellCommand(
   timedOut: boolean;
   durationMs: number;
 }> {
-  const shellBin = hook.shell === "sh" ? "sh" : "bash";
+  const shellBin = hook.shell === "sh" ? "sh" : resolveBashExecutable();
   const timeoutMs = (hook.timeout ?? DEFAULT_TIMEOUT_SEC) * 1000;
   const startTime = Date.now();
 
@@ -100,6 +102,8 @@ async function runShellCommand(
         CCAGENT_PROJECT_DIR: cwd,
         ...(hook.env ?? {}),
       },
+      detached: process.platform !== "win32",
+      windowsHide: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
@@ -108,32 +112,32 @@ async function runShellCommand(
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    let terminating = false;
 
-    const onAbort = () => {
+    const finish = (exitCode: number) => {
       if (settled) return;
-      aborted = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Best-effort; process may have already exited.
-      }
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      resolve({ stdout, stderr, exitCode, aborted, timedOut, durationMs: Date.now() - startTime });
     };
 
-    if (signal?.aborted) {
-      // Already aborted before spawn finished — bail synchronously.
-      onAbort();
-    } else {
-      signal?.addEventListener("abort", onAbort);
-    }
+    const terminate = (reason: "abort" | "timeout") => {
+      if (settled || terminating) return;
+      terminating = true;
+      aborted = reason === "abort";
+      timedOut = reason === "timeout";
+      clearTimeout(timer);
+      void terminateProcessTree(child, { processGroup: process.platform !== "win32" }).catch(() => {}).then(() => {
+        child.stdin.destroy();
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(aborted ? 130 : 124);
+      });
+    };
 
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // Best-effort.
-      }
-    }, timeoutMs);
+    const onAbort = () => terminate("abort");
+    const timer = setTimeout(() => terminate("timeout"), timeoutMs);
 
     child.stdout.on("data", (chunk: Buffer) => {
       stdout += chunk.toString("utf-8");
@@ -145,41 +149,19 @@ async function runShellCommand(
     child.on("error", (err) => {
       // Spawn failed (e.g. shell binary missing). Synthesize a
       // non-blocking error result.
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolve({
-        stdout,
-        stderr: stderr || `Hook spawn failed: ${err.message}`,
-        exitCode: 1,
-        aborted,
-        timedOut,
-        durationMs: Date.now() - startTime,
-      });
+      stderr ||= `Hook spawn failed: ${err.message}`;
+      if (!terminating) finish(1);
     });
 
     child.on("close", (code) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      resolve({
-        stdout,
-        stderr,
-        exitCode: code ?? (aborted ? 130 : 1),
-        aborted,
-        timedOut,
-        durationMs: Date.now() - startTime,
-      });
+      if (!terminating) finish(code ?? 1);
     });
 
-    // Feed the event payload over stdin and close.
-    try {
-      child.stdin.end(jsonInput);
-    } catch {
-      // Race: child exited before stdin write finished. The 'close'
-      // handler will resolve us with whatever we captured so far.
-    }
+    // A shell that exits before reading the payload can close the pipe first.
+    child.stdin.on("error", () => {});
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (signal?.aborted) onAbort();
+    else child.stdin.end(jsonInput);
   });
 }
 

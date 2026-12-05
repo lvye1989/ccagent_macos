@@ -54,7 +54,12 @@ const supplier = createServer(async (request, response) => {
     } else if (user.includes("SSE_GAP_QUESTION")) {
       if (!calls.includes("AskUserQuestion")) reply(response, "", { name: "AskUserQuestion", input: { questions: [{ header: "Continue", question: "Continue the isolated fixture?", options: [{ label: "Continue" }, { label: "Stop" }] }] } }, 620);
       else reply(response, "QUESTION_CONTINUED_ONCE");
-    } else if (user.includes("SCHEDULE_FAILURE")) {
+    } else if (user === "FAIL_AFTER_READ" && !calls.includes("Read")) {
+      reply(response, "", { name: "Read", input: { file_path: path.join(workspace, "resume-evidence.txt") } });
+    } else if (user === "RESUME_FROM_SAVED_RESULTS") {
+      assert.ok(messages.some(message => message.role === "tool" && String(message.content).includes("RESUME_EVIDENCE")));
+      reply(response, "CONTINUED_WITH_PRIOR_TOOL_RESULT");
+    } else if (user.includes("SCHEDULE_FAILURE") || user === "FAIL_AFTER_READ") {
       response.writeHead(400, { "content-type": "application/json" }); response.end(JSON.stringify({ error: { message: "Synthetic nonretryable model failure", type: "invalid_request_error" } }));
     } else if (user.includes("SCHEDULE_STOP")) {
       response.writeHead(200, { "content-type": "text/event-stream" }); response.flushHeaders(); held.add(response);
@@ -82,9 +87,9 @@ const origin = `http://127.0.0.1:${port}`, environment: NodeJS.ProcessEnv = { ..
 for (const key of Object.keys(environment)) if (/API.?KEY|SECRET|TOKEN/i.test(key) || /^(ANTHROPIC|OPENAI|QWEN|DASHSCOPE|OLLAMA|GEMINI)_/i.test(key) || ["CCAGENT_ACCOUNT_ID", "CCAGENT_AUTH_SESSION_FILE", "CCAGENT_DESKTOP_APP", "NODE_TLS_REJECT_UNAUTHORIZED"].includes(key)) delete environment[key];
 let child: ChildProcess | undefined, logs = "", cookie = "", checks = 0;
 const pause = (ms = 35) => new Promise(resolve => setTimeout(resolve, ms));
-async function waitFor(check: () => boolean | Promise<boolean>, message: string, timeout = 20000) {
+async function waitFor(check: () => boolean | Promise<boolean>, message: string, timeout = 20000, pollInterval = 35) {
   const end = Date.now() + timeout;
-  while (Date.now() < end) { if (await check()) return; await pause(); }
+  while (Date.now() < end) { if (await check()) return; await pause(pollInterval); }
   throw new Error(message + "\n" + logs);
 }
 async function request(route: string, body?: Record<string, unknown>) {
@@ -108,7 +113,24 @@ async function stopWeb() {
   const timeout = setTimeout(() => { if (process.platform === "win32" && exiting.pid) { try { execFileSync("taskkill.exe", ["/PID", String(exiting.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" }); } catch { exiting.kill(); } } else exiting.kill(); }, 5000);
   await exited; clearTimeout(timeout);
 }
+async function crashWeb() {
+  const crashing = child;
+  assert.ok(crashing?.pid && crashing.exitCode === null && crashing.pid !== process.pid);
+  const exited = new Promise<void>(resolve => crashing.once("close", () => resolve()));
+  // Kill only this test's spawned process tree, without graceful turn settlement.
+  if (process.platform === "win32") execFileSync("taskkill.exe", ["/PID", String(crashing.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  else crashing.kill("SIGKILL");
+  await exited;
+}
 const state = (id: string) => json(`/api/sessions/${id}`);
+async function fixtureTranscript(id: string) {
+  const projects = path.join(home, "projects");
+  for (const project of await fs.readdir(projects)) {
+    const filename = path.join(projects, project, `${id}.jsonl`);
+    if (await fs.stat(filename).then(stat => stat.isFile(), () => false)) return filename;
+  }
+  throw new Error("Web worker did not persist its fixture journal");
+}
 async function create() { return (await json("/api/sessions", { model: profileId, mode: "default" }, 201)).sessionId as string; }
 async function run(id: string, text: string) {
   await json(`/api/sessions/${id}/messages`, { text }, 202);
@@ -154,6 +176,15 @@ try {
     assert.equal(await fs.readFile(path.join(workspace, "approval-gap.txt"), "utf8"), "APPROVED_WRITE_ONCE");
     assert.equal(requests.filter(item => item.user === "SSE_GAP_PERMISSION").length, 3, "discovery, write approval and continuation each run once");
     assert.equal((await request(`/api/sessions/${id}/respond`, { id: restored.pending.id, decision: "allow_once" })).status, 409);
+    const final = await state(id);
+    const journal = await fs.readFile(await fixtureTranscript(id), "utf8");
+    assert.ok(journal, "Real source-mode Web worker must persist its execution journal");
+    const execution = journal.trim().split(/\r?\n/).map(line => JSON.parse(line)).filter(entry => entry.type === "execution").map(entry => entry.event);
+    assert.ok(execution.length);
+    assert.ok(execution.every(event => event.turnId === final.execution.id), "Live Web turn ID must match the durable request/tool/approval ID");
+    const tool = execution.find(event => event.phase === "tool_result" && event.toolName === "Write");
+    assert.ok(tool?.requestId); assert.ok(execution.some(event => event.phase === "request_start" && event.requestId === tool.requestId));
+    assert.ok(execution.some(event => event.phase === "tool_approval" && event.toolUseId === tool.toolUseId && event.decision === "allow_once"));
   });
   await test("stopping at a pending approval releases the worker and cannot execute a stale approval or replay the write", async () => {
     const id = await create(); await json(`/api/sessions/${id}/messages`, { text: "SSE_GAP_PERMISSION_STOP" }, 202);
@@ -165,6 +196,19 @@ try {
     assert.equal(await fs.stat(path.join(workspace, "must-not-write.txt")).then(() => true, () => false), false);
     await pause(1100); assert.equal(requests.filter(item => item.user === "SSE_GAP_PERMISSION_STOP").length, 2);
     assert.equal((await run(id, "SEED_HISTORY_after_explicit_stop")).lastTurnReason, "completed");
+  });
+  await test("a hard Web worker crash restores unknown tool outcomes without automatically replaying the task", async () => {
+    const id = await create();
+    await json(`/api/sessions/${id}/messages`, { text: "SSE_GAP_QUESTION_CRASH" }, 202);
+    await waitFor(async () => Boolean((await state(id)).pending), "Crash fixture must reach an in-flight tool");
+    const before = requests.filter(item => item.user === "SSE_GAP_QUESTION_CRASH").length;
+    await crashWeb(); await startWeb();
+    const restored = await state(id);
+    assert.equal(restored.busy, false); assert.equal(restored.pending, null);
+    assert.equal(restored.lastTurnReason, "incomplete");
+    assert.match(JSON.stringify(restored.messages), /Execution outcome unknown/);
+    assert.equal(requests.filter(item => item.user === "SSE_GAP_QUESTION_CRASH").length, before);
+    assert.equal((await run(id, "SEED_HISTORY_after_unknown_outcome")).lastTurnReason, "completed");
   });
   await test("Web manual compaction survives worker restart and the next request uses the summary rather than old history", async () => {
     const id = await create(); for (let index = 0; index < 12; index++) await run(id, `SEED_HISTORY_${index} preserve the same goal`);
@@ -194,8 +238,53 @@ try {
     let stopped: any; await waitFor(async () => { stopped = await state(id); return !stopped.busy; }, "Stopped compacted request must become idle");
     assert.equal(stopped.lastTurnReason, "aborted");
     await stopWeb(); await startWeb(); const restored = await state(id);
+    assert.equal(restored.lastTurnReason, "aborted");
     assert.equal(restored.messages.filter((message: any) => message.role === "user" && message.content === "UNIQUE_NEW_REQUIREMENT_PRETURN_AUTO_STOP").length, 1);
     assert.deepEqual(restored.messages, stopped.messages);
+  });
+  await test("a failed model request retains its reason and receipt across restart and resumes from the completed tool result", async () => {
+    await fs.writeFile(path.join(workspace, "resume-evidence.txt"), "RESUME_EVIDENCE");
+    const id = await create(), stopped = await run(id, "FAIL_AFTER_READ");
+    assert.equal(stopped.lastTurnReason, "model_error");
+    assert.equal(stopped.lastTurnFailure.step, 2);
+    assert.equal(stopped.lastTurnFailure.httpStatus, 400);
+    assert.match(stopped.lastTurnFailure.requestId, /^[a-f0-9-]{36}$/);
+    assert.equal(stopped.lastTurnFailure.source, "provider");
+    assert.equal(stopped.execution.tools.filter((tool: any) => tool.name === "Read").length, 1);
+    await stopWeb(); await startWeb(); const restored = await state(id);
+    assert.equal(restored.lastTurnReason, stopped.lastTurnReason);
+    assert.deepEqual(restored.lastTurnFailure, stopped.lastTurnFailure);
+    const snapshot = await firstEvent(id, restored.lastEventId);
+    assert.equal(snapshot.lastTurnReason, stopped.lastTurnReason);
+    assert.deepEqual(snapshot.lastTurnFailure, stopped.lastTurnFailure);
+    const resume = { text: "RESUME_FROM_SAVED_RESULTS", resumeTurnId: stopped.execution.id };
+    const route = `/api/sessions/${id}/messages`;
+    assert.equal((await json(route, resume, 409)).code, "STALE_RESUME", "An arbitrary provider HTTP 400 does not qualify as a confirmed quota failure");
+
+    // Exercise a real previous-version transcript with an identified failed request and no error classification.
+    await stopWeb();
+    const filename = await fixtureTranscript(id);
+    const entries = (await fs.readFile(filename, "utf8")).trim().split(/\r?\n/).map(line => JSON.parse(line));
+    const rejected = entries.find(entry => entry.type === "execution" && entry.event.phase === "request_end" && entry.event.status === "error").event;
+    delete rejected.requestError;
+    rejected.platformReceipt = { logicalRequestId: rejected.requestId, actualRequestId: rejected.requestId, status: "unverified", authoritative: false };
+    await fs.writeFile(filename, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
+    await startWeb();
+    const old = await state(id);
+    assert.equal(old.resumableTurnId, resume.resumeTurnId);
+    assert.equal(old.lastTurnFailure.source, "unknown");
+    assert.equal(old.lastTurnFailure.billingStatus, "unverified");
+    const responses = await Promise.all([request(route, resume), request(route, resume)]);
+    assert.deepEqual(responses.map(response => response.status).sort(), [202, 409], "Only one tab may start recovery");
+    assert.equal((await responses.find(response => response.status === 409)!.json()).code, "STALE_RESUME");
+    let continued: any;
+    await waitFor(async () => { continued = await state(id); return !continued.busy && continued.lastTurnReason === "completed"; }, "Resume must finish");
+    assert.equal(continued.lastTurnReason, "completed");
+    assert.equal(continued.lastTurnFailure, null);
+    assert.equal(continued.execution.tools.length, 0);
+    assert.equal(requests.filter(item => item.user === "FAIL_AFTER_READ").length, 2);
+    assert.equal((await json(route, resume, 409)).code, "STALE_RESUME", "A late tab or lost acceptance response cannot start an already recovered task again");
+    assert.equal(requests.filter(item => item.user === "RESUME_FROM_SAVED_RESULTS").length, 1);
   });
   async function schedule(prompt: string) {
     const { task } = await json("/api/schedules", { title: prompt, prompt, nextRunAt: new Date(Date.now() + 60_000).toISOString(), repeat: "none", model: profileId, mode: "default" }, 201);
@@ -222,7 +311,14 @@ try {
   });
   await test("a long tool chain continues without extra input and its turn limit pauses the schedule truthfully", async () => {
     const id = await schedule("SCHEDULE_LIMIT"); let task: any;
-    await waitFor(async () => { task = await scheduled(id); return task.status === "paused"; }, "A turn-limited schedule must pause");
+    // Exercise every real request and durable tool receipt. Give shared CI runners time to finish the chain.
+    try {
+      await waitFor(async () => { task = await scheduled(id); return task.status === "paused"; },
+        "A turn-limited schedule must pause", 90_000, 250);
+    } catch (cause) {
+      const observed = requests.filter(item => item.user === "SCHEDULE_LIMIT").length;
+      throw new Error(`Scheduled tool chain did not pause (status=${task?.status ?? "unavailable"}, model requests=${observed})`, { cause });
+    }
     assert.ok(task.lastError); const final = await state(task.lastSessionId);
     assert.equal(final.lastTurnReason, "max_turns"); assert.ok(final.execution.tools.length >= 40);
     assert.ok(final.execution.tools.every((tool: any) => tool.name === "Read" && tool.completedAt && !tool.isError));

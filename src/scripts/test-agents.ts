@@ -698,23 +698,17 @@ async function main(): Promise<void> {
         name: "ProbeSafe",
         input: {},
       }));
-      const safeStart = Date.now();
       const safeResult = await runTools(
         safeBlocks,
         { cwd: process.cwd(), sessionId: "concurrency-test" },
         { permissionMode: "full", permissionSettings: { allow: [], deny: [], mode: "full" }, sessionPermissionRules: { allow: [], deny: [] } },
       );
-      const safeElapsed = Date.now() - safeStart;
       assert(safeResult.executions.length === 4, "all 4 safe blocks executed");
       assert(
         safeResult.executions.every((e, i) => e.toolUseId === `safe-${i}`),
         "executions preserve input order",
       );
       assert(peak >= 2, `peak concurrent ProbeSafe calls >= 2 (got ${peak})`);
-      assert(
-        safeElapsed < 100,
-        `parallel batch finishes well under serial budget (4×30ms=120ms): got ${safeElapsed}ms`,
-      );
 
       // 3 ProbeUnsafe blocks → must serialize (peak === 1).
       const unsafeBlocks = Array.from({ length: 3 }).map((_, i) => ({

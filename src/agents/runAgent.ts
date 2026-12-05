@@ -37,7 +37,7 @@ import type {
   PermissionSettings,
 } from "../permissions/permissions.js";
 import { resolveAgentTools } from "./resolveAgentTools.js";
-import type { AgentDefinition, AgentRunResult } from "./types.js";
+import { agentRunFailure, type AgentDefinition, type AgentRunResult } from "./types.js";
 import { isAgentEnabled, agentClosedMessage } from "./preferences.js";
 import type { ContentBlock, Usage } from "../types/message.js";
 import { withRhinoTaskCleanup, rhinoCleanupSummary, markRhinoTaskFailure } from "../tools/rhinoArtifacts.js";
@@ -169,7 +169,7 @@ function extractFinalAssistantText(messages: MessageParam[], failed = false): st
     if (joined) return joined;
   }
   return failed
-    ? "(No completed assistant response before the model request failed.)"
+    ? "(No completed assistant response before the task stopped.)"
     : "(Sub-agent completed but produced no text output.)";
 }
 
@@ -240,9 +240,9 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
       ? `${params.parentToolContext.sessionId}/agent-${def.agentType}-${Date.now().toString(36)}`
       : `agent-${def.agentType}-${Date.now().toString(36)}`);
 
-  const subPermissionMode = resolveSubAgentPermissionMode(
+  const getPermissionMode = () => resolveSubAgentPermissionMode(
     def.permissionMode,
-    params.permissionMode,
+    (params.parentToolContext.getPermissionMode?.() as PermissionMode | undefined) ?? params.permissionMode,
   );
 
   const subToolContext: ToolContext = {
@@ -266,9 +266,8 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
       if (parent.toolUseId) parent.onToolProgress?.({ id: parent.toolUseId, name: "Agent", detail: `${progress.name}：${progress.detail}` });
     },
     agentTeamsAllowed: params.parentToolContext.agentTeamsAllowed,
-    // Sub-agent reads its own mode — isolating plan-mode transitions
-    // (Enter/ExitPlanMode) from the parent's mode state.
-    getPermissionMode: () => subPermissionMode,
+    // Re-read the owning session's mode for each decision, including background work.
+    getPermissionMode,
     // Foreground sub-agents may display the same structured question cards
     // as the parent. Background agents remain headless and must never block
     // waiting for terminal input.
@@ -329,7 +328,7 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
     abortSignal,
     toolContext: subToolContext,
     maxTurns: def.maxTurns ?? DEFAULT_AGENT_MAX_TURNS,
-    permissionMode: subPermissionMode,
+    permissionMode: getPermissionMode(),
     permissionSettings: params.permissionSettings,
     sessionPermissionRules: params.sessionPermissionRules,
     onPermissionRequest: params.onPermissionRequest,
@@ -345,7 +344,7 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
   let totalUsage: Usage = { input_tokens: 0, output_tokens: 0 };
   let turnCount = 0;
   let reason: LoopTerminationReason = "completed";
-  let lastModelError: string | undefined;
+  let lastError: string | undefined;
 
   while (true) {
     const { value, done } = await loop.next();
@@ -357,7 +356,7 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
       break;
     }
     if (value.type === "tool_use_done" && value.result.isError) markRhinoTaskFailure();
-    if (value.type === "error") lastModelError = value.error.message;
+    if (value.type === "error") lastError = value.error.message;
     if (params.onProgress) {
       switch (value.type) {
         case "tool_use_start":
@@ -394,7 +393,8 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
   }
 
   const totalToolUseCount = countToolUses(finalMessages);
-  const finalText = extractFinalAssistantText(finalMessages, reason === "model_error");
+  const failure = agentRunFailure({ reason, modelError: lastError, executionError: lastError });
+  const finalText = extractFinalAssistantText(finalMessages, Boolean(failure));
   const totalDurationMs = Date.now() - startTime;
   const totalTokens = (totalUsage.input_tokens ?? 0) + (totalUsage.output_tokens ?? 0);
 
@@ -416,9 +416,7 @@ async function runChildAgentLoop(params: RunChildAgentParams): Promise<AgentRunR
     outputTokens: totalUsage.output_tokens ?? 0,
     turnCount,
     reason,
-    ...(reason === "model_error"
-      ? { modelError: lastModelError ?? "The model request failed before completion." }
-      : {}),
+    ...(failure ? reason === "model_error" ? { modelError: failure } : { executionError: failure } : {}),
     ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

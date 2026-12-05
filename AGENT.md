@@ -31,7 +31,7 @@ There is **no** catch-all `npm test` and no lint/format script. Tests are smoke/
 - **Start built binary:** `npm start` → `node dist/ccagent.js`
 - **Start local Web:** `npm run web` → `node dist/ccagent.js web`
 - **Cloud admin:** from `cloud/`, run `npm ci`, `npm run typecheck`, `npm run build`; local development uses port 4310. Account and database configuration are required for authenticated admin operations.
-- **Upstream baseline:** `lvye1989/ccagent`, branch `codebit`, commit `4edb0d9582a3e99ecf7352c02e4207ef4f950d58` (2026-11-12 +0800). Retain this repository's native macOS Computer Use and Rhino adapters. The imported desktop installer script currently targets Windows x64.
+- **Upstream baseline:** `lvye1989/ccagent`, branch `codebit`, commit `c116e7d86754f8b4c06e725cc519e3c9672118ba` (2026-12-05 +0800). Retain this repository's native macOS Computer Use and Rhino adapters. The imported desktop installer script currently targets Windows x64.
 - **Stage smokes:** `npm run test:stage20` … `test:stage36`
 - **Release gate:** `npm run verify:release`
 - **Domain smokes:** `test:queryengine`, `test:providerstream`, `test:notices`, `test:streaming`, `test:tasks`, `test:mcp`, `test:skills`, `test:sandbox`, `test:agents`, `test:filehistory`, `test:resilience`

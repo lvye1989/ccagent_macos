@@ -8,7 +8,6 @@
  */
 
 import { getPlatformGatewayClient, officialRole } from "../../platform/gatewayClient.js";
-import { officialAuxiliaryEnabled } from "../../platform/serviceState.js";
 
 export const DEFAULT_OPENROUTER_JEV_ENDPOINT =
   "https://openrouter.ai/api/alpha/decisions";
@@ -253,7 +252,7 @@ export async function callOpenRouterJev(
   request: JevDecisionRequest,
   options: OpenRouterJevOptions,
 ): Promise<JevDecisionResponse> {
-  const official = officialAuxiliaryEnabled() ? await officialRole("decision") : null;
+  const official = await officialRole("decision");
   if (official) {
     const signal = options.signal ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 8000)]) : AbortSignal.timeout(options.timeoutMs ?? 8000);
     const response = await (await getPlatformGatewayClient()).call("decisions", { model: official.id, state: request.state, questions: request.questions }, { signal });

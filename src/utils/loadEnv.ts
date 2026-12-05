@@ -26,6 +26,7 @@ import dotenv from "dotenv";
 import { getCCAgentPath } from "./paths.js";
 import { WEB_SECRET_FILE, WEB_SECRET_PREFIX } from "./webSecrets.js";
 import { isProjectTrusted } from "../config/globalState.js";
+import { clearLocalModelRuntime, refreshLocalModelRuntime } from "../services/localModelServices.js";
 import {
   getUserSettingsPath,
   getProjectSettingsPath,
@@ -79,6 +80,7 @@ function readJsonEnv(filePath: string): Record<string, string> {
 
 export async function loadEnv(): Promise<void> {
   const cwd = process.cwd();
+  clearLocalModelRuntime();
 
   // Trust may change between loads (first-run consent or another cwd). Do not
   // leave previously injected repository values active after revocation.
@@ -132,11 +134,11 @@ export async function loadEnv(): Promise<void> {
   // value leaves the key unavailable rather than falling back to another path.
   // `quiet` suppresses dotenv's "injected env (N) from .env" tip banner so
   // the REPL opens on a clean welcome card instead of a stray log line.
-  if (!configuredEnvFile && !trusted) return;
-  const envFile = configuredEnvFile
-    ? path.resolve(cwd, configuredEnvFile)
-    : path.join(cwd, ".env");
-  const dotenvValues: Record<string, string> = {};
-  dotenv.config({ path: envFile, processEnv: dotenvValues, override: true, quiet: true });
-  applyValues(dotenvValues, !configuredEnvFile);
+  if (configuredEnvFile || trusted) {
+    const envFile = configuredEnvFile ? path.resolve(cwd, configuredEnvFile) : path.join(cwd, ".env");
+    const dotenvValues: Record<string, string> = {};
+    dotenv.config({ path: envFile, processEnv: dotenvValues, override: true, quiet: true });
+    applyValues(dotenvValues, !configuredEnvFile);
+  }
+  await refreshLocalModelRuntime(cwd);
 }

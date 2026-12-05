@@ -118,7 +118,7 @@ async function codeTargetsApplication(command: string, cwd: string): Promise<boo
 }
 
 export async function applicationProtectionReason(toolName: string, input: Record<string, unknown>, context: { cwd: string; applicationProtection?: boolean }): Promise<string | undefined> {
-  if (!context.applicationProtection || READ_TOOLS.has(toolName)) return undefined;
+  if (!context.applicationProtection || READ_TOOLS.has(toolName) || toolName === "InspectPowerPoint") return undefined;
   const visit = async (value: unknown, key = "", depth = 0): Promise<boolean> => {
     if (depth > 20) throw new Error("Application protection input nesting exceeds limit");
     if (typeof value === "string") {
@@ -134,7 +134,9 @@ export async function applicationProtectionReason(toolName: string, input: Recor
   };
   // Importing an existing model is read-only with respect to its file.
   if (toolName === "RhinoAction" && input.action === "import_export" && (input.parameters as Record<string, unknown> | undefined)?.operation === "import") return undefined;
-  return await visit(input) && !(await canMaintainApplication()) ? APPLICATION_PROTECTION_MESSAGE : undefined;
+  // ComposePowerPoint writes only its destination. Slide text is document content.
+  const effects = toolName === "ComposePowerPoint" ? { output_path: input.output_path } : input;
+  return await visit(effects) && !(await canMaintainApplication()) ? APPLICATION_PROTECTION_MESSAGE : undefined;
 }
 
 export async function assertApplicationProtection(toolName: string, input: Record<string, unknown>, context: { cwd: string; applicationProtection?: boolean }): Promise<void> {

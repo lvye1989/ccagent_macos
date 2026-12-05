@@ -77,6 +77,7 @@ function pass(label: string) { assertions++; console.log(`PASS ${label}`); }
 
 async function run(name: string, agent: AgentDefinition, calls: RequestedCall[], options: {
   parentScope?: readonly Tool[]; available?: Tool[]; beforeReply?: () => void; signal?: AbortSignal;
+  getPermissionMode?: ToolContext["getPermissionMode"];
 } = {}) {
   executions.clear(); contexts.length = 0;
   scenario = { name, calls, requests: [], beforeReply: options.beforeReply };
@@ -86,6 +87,7 @@ async function run(name: string, agent: AgentDefinition, calls: RequestedCall[],
     parentToolContext: {
       cwd: workspace, sessionId: `parent-${name}`, notificationOwnerSessionId: "root-conversation", strictNotificationScope: true,
       temporaryChat: true, agentTeamsAllowed: false, officialVisionOnly: true, applicationProtection: true, abortSignal: options.signal,
+      getPermissionMode: options.getPermissionMode,
       ...(options.parentScope === undefined ? {} : { scopedTools: options.parentScope }),
     },
   });
@@ -134,6 +136,17 @@ try {
   assert.equal(executions.get("Read"), 1); assert.equal(executions.get("Write"), 1);
   for (const name of ["Agent", mcpWrite.name]) { assert.equal(executions.get(name) ?? 0, 0); assert.equal(narrow.byName.get(name)?.is_error, true); }
   pass("general-purpose retains authorized parent Read/Write capabilities without restoring MCP tools or recursive Agent");
+
+  let parentMode = "full";
+  const switched = await run("parent-mode-switched", general, [{ name: "Write", input: {
+    file_path: path.join(workspace, "fixture.txt"), content: "fixture",
+  } }], {
+    parentScope: [write], getPermissionMode: () => parentMode, beforeReply: () => { parentMode = "plan"; },
+  });
+  assert.deepEqual(switched.requests[0]!.tools, ["Write"]);
+  assert.equal(executions.get("Write") ?? 0, 0);
+  assert.equal(switched.byName.get("Write")?.is_error, true);
+  pass("a delegated write respects a switch to plan mode while the child is waiting for the model");
 
   const protectedChild = await run("general-protected-app", general, [{ name: "Write", input: {
     file_path: path.resolve(import.meta.dirname, "../../web/app.js"), content: "must never dispatch",

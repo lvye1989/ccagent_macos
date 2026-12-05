@@ -39,6 +39,7 @@ import { environmentModelProfiles, getQwenOmniModel, splitModelNames, DEFAULT_QW
 import { officialModelPrefix, readServiceBinding } from "../../../platform/serviceState.js";
 import { getPlatformAccountClient } from "../../../platform/account.js";
 import { normalizeOllamaBaseURL } from "../../ollama.js";
+import { effectiveModelHandle, envMain, envVision, localModelRuntime } from "../../localModelServices.js";
 
 export type ModelProtocol =
   | "anthropic"
@@ -47,6 +48,9 @@ export type ModelProtocol =
   | "gemini";
 
 export interface ModelProfile {
+  environmentModel?: boolean;
+  /** An explicitly selected Anthropic bearer token from the account's .env. */
+  anthropicBearer?: boolean;
   /** Supplier identity from the authenticated official catalog; not project metadata. */
   upstreamProvider?: string;
   /** Dedicated local Ollama preset, transported through the shared OpenAI adapter. */
@@ -140,6 +144,12 @@ export async function loadModelRoles(
       if (typeof value === "string" && value.trim()) roles[key] = value.trim();
     }
   }
+  const local = localModelRuntime();
+  if (local?.vision) {
+    for (const role of ["image", "vision", "multimodal", "computerUse", "computer_use"]) {
+      roles[role] = envVision;
+    }
+  }
   return roles;
 }
 
@@ -165,7 +175,8 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
   // Filtering only literal API keys still lets an untrusted repo override a
   // user's endpoint while inheriting their real key, or interpolate it into headers.
   const sources = await loadTrustedSettingSources(cwd);
-  const merged: Record<string, RawProfile> = environmentModelProfiles();
+  const local = localModelRuntime();
+  const merged: Record<string, RawProfile> = local ? {} : environmentModelProfiles();
   const warnings: string[] = [];
   let defaultModel: string | undefined;
 
@@ -211,6 +222,7 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
     }
     if (raw.disabled === true) { warnings.push(`models.${id}: disabled; complete the imported configuration in Settings`); continue; }
     if (id.startsWith(officialModelPrefix)) { warnings.push("CCAGENT 官方模型编号不能由项目或自定义配置覆盖。"); continue; }
+    if (id === envMain || id === envVision) { warnings.push("本机 .env 的模型编号由应用管理。"); continue; }
     const built = buildProfile(id, raw, warnings);
     if (built) {
       profiles[id] = built;
@@ -229,10 +241,12 @@ export async function loadProfiles(cwd: string = process.cwd()): Promise<LoadedP
         if (!["chat", "vision"].includes(route.service) || !["openai-chat", "openai-responses"].includes(route.protocol)) continue;
         const id = officialModelPrefix + route.id;
         profiles[id] = { id, platformService: route.id, upstreamProvider: route.provider, officialUpstreamModel: route.upstreamModel, protocol: route.protocol as ModelProtocol, model: route.id,
-          baseURL: binding!.configuration.origin + "/v1", maxTokens: route.limits.maxOutputTokens, contextWindow: route.limits.contextWindow };
+          baseURL: binding!.configuration.origin + "/v1", supportsVision: route.limits.maxImages > 0, maxTokens: route.limits.maxOutputTokens, contextWindow: route.limits.contextWindow };
       }
     } catch { warnings.push("官方服务配置需要重新验证；不会切换到其他供应商密钥。"); }
   }
+  if (local?.main) { profiles[envMain] = local.main; defaultModel = envMain; }
+  if (local?.vision) profiles[envVision] = local.vision;
   return { profiles, defaultModel, warnings, disabledProfiles: Object.entries(merged).filter(([, raw]) => raw.disabled === true).map(([id]) => id) };
 }
 
@@ -306,9 +320,11 @@ export async function resolveProfile(
   handle: string,
   cwd: string = process.cwd(),
 ): Promise<ModelProfile> {
+  handle = effectiveModelHandle(handle);
   const { profiles, disabledProfiles } = await loadProfiles(cwd);
   const declared = profiles[handle];
   if (declared) return declared;
+  if (handle === envMain || handle === envVision) throw new Error("所选本机 .env 模型当前不可用，请检查账户的模型接入设置。");
   const matches = Object.values(profiles).filter((profile) => profile.model === handle);
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) {

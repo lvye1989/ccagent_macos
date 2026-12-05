@@ -61,14 +61,22 @@ function waitForClose(child: ChildProcess, timeoutMs: number): Promise<boolean> 
 }
 
 /** Terminate the spawned shell and its descendants, then wait for cleanup. */
-export async function terminateProcessTree(child: ChildProcess): Promise<void> {
-  if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
+export async function terminateProcessTree(child: ChildProcess, options: { processGroup?: boolean } = {}): Promise<void> {
+  const pid = child.pid;
+  if (!pid) return;
+  if (process.platform !== "win32" && options.processGroup) {
+    // A detached POSIX shell owns this group, including commands retaining its pipes.
+    try { process.kill(-pid, "SIGKILL"); } catch { /* group already gone */ }
+    await waitForClose(child, 1_000);
+    return;
+  }
+  if (child.exitCode !== null || child.signalCode !== null) return;
 
   if (process.platform === "win32") {
     await new Promise<void>((resolve) => {
       const killer = spawn(
         "taskkill.exe",
-        ["/PID", String(child.pid), "/T", "/F"],
+        ["/PID", String(pid), "/T", "/F"],
         { windowsHide: true, stdio: "ignore" },
       );
       killer.once("error", () => {

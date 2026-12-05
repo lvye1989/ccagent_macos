@@ -2,15 +2,17 @@
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { accountHome } from "../platform/account.js";
+import { getProjectHash } from "../session/storage.js";
 import { startWhiteboardAIFixture } from "./helpers/whiteboardAIFixture.js";
 
-const fixture = await startWhiteboardAIFixture(), { origin } = fixture;
-const deadline = AbortSignal.timeout(45000);
+const fixture = await startWhiteboardAIFixture({ reviewReads: true }), { origin } = fixture;
+const deadline = AbortSignal.timeout(65000);
 const pause = () => new Promise(resolve => setTimeout(resolve, 50));
 let checks = 0;
 type Execution = { id: string; startedAt: string; completedAt: string | null; reason: string | null;
   tools: Array<{ id: string; name: string; startedAt: string; completedAt: string | null; phase?: string; isError?: boolean }> };
-type WebEvent = { type: string; id?: string; reason?: string; text?: string; name?: string; timestamp: string; turnId?: string;
+type WebEvent = { type: string; id?: string; kind?: string; reason?: string; text?: string; name?: string; timestamp: string; turnId?: string;
   startedAt?: string; completedAt?: string; isError?: boolean; execution?: Execution | null; serverTime?: string };
 type EventFeed = { next: () => Promise<WebEvent>; close: () => Promise<void>; lastId: () => number };
 const feeds: EventFeed[] = [];
@@ -65,7 +67,7 @@ try {
   const stop = (cookie = owner) => request(`/api/sessions/${sessionId}/interrupt`, cookie, {});
   const snapshot = async () => {
     const response = await request(`/api/sessions/${sessionId}`, owner); assert.equal(response.status, 200);
-    return response.json() as Promise<{ busy: boolean; execution: Execution | null; serverTime: string; lastTurnReason: string }>;
+    return response.json() as Promise<{ busy: boolean; mode: string; execution: Execution | null; serverTime: string; lastTurnReason: string }>;
   };
   assert.equal((await snapshot()).execution, null, "a session without a turn has no invented execution time");
   let feed = await openFeed(sessionId, owner);
@@ -141,6 +143,93 @@ try {
   assert.equal(finished.execution!.completedAt, finalEvent.timestamp); assert.ok(finished.execution!.tools.every(tool => tool.completedAt));
   assert.ok(finished.execution!.tools.every(tool => !Object.hasOwn(tool, "input") && !Object.hasOwn(tool, "command")));
   pass("real tool results retain server timestamps, error status and a bounded per-turn state without argument disclosure");
+
+  const sibling = await (await request("/api/sessions", owner, { mode: "default" })).json() as { sessionId: string };
+  const modeRoute = `/api/sessions/${sessionId}/mode`;
+  const changeMode = async (mode: string) => {
+    const response = await request(modeRoute, owner, { mode });
+    assert.equal(response.status, 200);
+    assert.equal((await response.json() as { mode: string }).mode, mode);
+  };
+  const file = path.join(fixture.workspace, "mode-switch.txt");
+  await changeMode("full");
+  assert.equal((await turn("MODE_SWITCH_WRITE HOLD_BEFORE_DISPATCH")).status, 202);
+  const draft = await until(feed, event => event.type === "tool_preparing" && event.name === "Write");
+  assert.equal((await request(modeRoute, other, { mode: "plan" })).status, 404);
+  assert.equal((await request(modeRoute, owner, { mode: "invalid" })).status, 400);
+  assert.equal((await snapshot()).mode, "full");
+  await changeMode("plan");
+  const during = await snapshot(); assert.equal(during.busy, true); assert.equal(during.execution!.id, draft.turnId);
+  fixture.finishModeWrite();
+  const denied = await until(feed, event => event.type === "tool_done" && event.name === "Write");
+  assert.equal(denied.isError, true);
+  const restricted = await until(feed, event => event.type === "turn_complete");
+  assert.equal(restricted.reason, "completed"); assert.equal(restricted.turnId, draft.turnId);
+  await assert.rejects(fs.access(file), { code: "ENOENT" });
+  const nextTools = fixture.requests.at(-1)!.tools;
+  assert.ok(nextTools.includes("ExitPlanMode") && !nextTools.includes("EnterPlanMode"), "Next provider request uses the live tool policy");
+  assert.equal((await (await request(`/api/sessions/${sibling.sessionId}`, owner)).json()).mode, "default");
+  pass("a live downgrade blocks the drafted Write in the same turn and only changes the selected session");
+
+  for (const mode of ["plan", "full"] as const) {
+    await changeMode("default");
+    assert.equal((await turn(`MODE_SWITCH_WRITE pending then ${mode}`)).status, 202);
+    const approval = await until(feed, event => event.type === "interaction" && event.kind === "permission");
+    await changeMode(mode);
+    assert.equal((await request(`/api/sessions/${sessionId}/respond`, owner, { id: approval.id, decision: "allow_once" })).status, 409);
+    const result = await until(feed, event => event.type === "tool_done" && event.name === "Write");
+    assert.equal(result.isError, mode === "plan");
+    assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+    if (mode === "plan") await assert.rejects(fs.access(file), { code: "ENOENT" });
+    else assert.equal(await fs.readFile(file, "utf8"), "mode-switch fixture");
+  }
+  pass("changing mode while awaiting permission invalidates the old approval and decides the pending write under the new mode");
+
+  await changeMode("default");
+  assert.equal((await turn("MODE_SWITCH_DOMAIN keep first-visit approval")).status, 202);
+  const originalApproval = await until(feed, event => event.type === "interaction" && event.kind === "permission");
+  await changeMode("plan");
+  const renewedApproval = await until(feed, event => event.type === "interaction" && event.kind === "permission");
+  assert.notEqual(renewedApproval.id, originalApproval.id);
+  const respond = (answer: Record<string, unknown>) => request(`/api/sessions/${sessionId}/respond`, owner, answer);
+  assert.equal((await respond({ id: originalApproval.id, decision: "allow_once" })).status, 409);
+  assert.equal((await respond({ id: renewedApproval.id, decision: "deny" })).status, 200);
+  assert.equal((await until(feed, event => event.type === "tool_done" && event.name === "WebFetch")).isError, true);
+  await until(feed, event => event.type === "turn_complete");
+  pass("a first-visit domain that still needs approval gets a new review and cannot use an old decision");
+
+  await changeMode("full");
+  assert.equal((await turn("MODE_SWITCH_QUESTION keep user input open")).status, 202);
+  const question = await until(feed, event => event.type === "interaction" && event.kind === "question");
+  await changeMode("default");
+  assert.equal((await respond({ id: question.id, answers: { "Choose a shape?": "Circle" } })).status, 200);
+  assert.equal((await until(feed, event => event.type === "tool_done" && event.name === "AskUserQuestion")).isError, false);
+  assert.equal((await until(feed, event => event.type === "turn_complete")).reason, "completed");
+  pass("changing permissions while a question is open preserves its answer and the same turn");
+
+  const parallel = `/api/sessions/${sibling.sessionId}`;
+  const parallelFeed = await openFeed(sibling.sessionId, owner);
+  assert.equal((await request(parallel + "/messages", owner, { text: "MODE_SWITCH_PARALLEL review two simultaneous reads" })).status, 202);
+  const firstApproval = await until(parallelFeed, event => event.type === "interaction" && event.kind === "permission");
+  const project = await getProjectHash(fixture.workspace);
+  const journalPath = path.join(accountHome(fixture.base, fixture.account.users[0]!.id), "projects", project, sibling.sessionId + ".jsonl");
+  const waiting = new Set<string>();
+  for (let i = 0; i < 100 && waiting.size < 2; i++) {
+    const journal = await fs.readFile(journalPath, "utf8");
+    for (const line of journal.split("\n").slice(0, -1)) {
+      const { event } = JSON.parse(line);
+      if (event?.phase === "tool_approval" && event.decision === "requested") waiting.add(event.toolUseId);
+    }
+    if (waiting.size < 2) await pause();
+  }
+  assert.equal(waiting.size, 2, "Both concurrent reads reached the manual gate before the mode switch");
+  assert.equal((await request(parallel + "/mode", owner, { mode: "full" })).status, 200);
+  assert.equal((await request(parallel + "/respond", owner, { id: firstApproval.id, decision: "allow_once" })).status, 409);
+  assert.equal((await until(parallelFeed, event => event.type === "turn_complete")).reason, "completed");
+  const parallelState = await (await request(parallel, owner)).json() as { execution: Execution; pending: unknown };
+  assert.equal(parallelState.pending, null);
+  assert.deepEqual(parallelState.execution.tools.map(tool => [tool.name, tool.isError]), [["Read", false], ["Read", false]]);
+  pass("a mode switch rechecks both the visible approval and the queued parallel approval without leaving the task stuck");
   console.log(`${checks} Web interruption checks passed (actual QueryEngine and HTTP; synthetic auth/model, no cloud settlement or provider charge).`);
 } finally {
   await Promise.allSettled(feeds.map(feed => feed.close()));

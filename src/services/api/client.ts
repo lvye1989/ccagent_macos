@@ -12,15 +12,25 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import { USER_AGENT } from "../../version.js";
+import { DEFAULT_MODEL } from "./providers/modelConfig.js";
+
+export { DEFAULT_MODEL };
 
 // ─── Default Configuration ─────────────────────────────────────────
 
-export const DEFAULT_MODEL = process.env.ANTHROPIC_MODEL || "claude-sonnet-4-20250514";
 export const CAPPED_DEFAULT_MAX_TOKENS = 8_000;
 export const ESCALATED_MAX_TOKENS = 64_000;
 export const COMPACT_MAX_OUTPUT_TOKENS = 20_000;
 export const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3;
 export const DEFAULT_MAX_TOKENS = CAPPED_DEFAULT_MAX_TOKENS;
+
+export function requestOutputTokens(profile: { maxTokens?: number; platformService?: string; environmentModel?: boolean }, requested?: number): number {
+  if (profile.platformService || (profile.environmentModel && profile.maxTokens !== undefined)) {
+    const limit = profile.maxTokens ?? DEFAULT_MAX_TOKENS;
+    return Math.min(limit, requested ?? limit);
+  }
+  return profile.maxTokens ?? requested ?? DEFAULT_MAX_TOKENS;
+}
 
 // ─── Client Singleton ──────────────────────────────────────────────
 
@@ -36,13 +46,16 @@ export function getAnthropicClient(options?: {
   apiKey?: string;
   baseURL?: string;
   defaultHeaders?: Record<string, string>;
+  onlyProfileKey?: boolean;
+  bearer?: boolean;
 }): Anthropic {
   if (clientInstance && !options) {
     return clientInstance;
   }
 
   const client = new Anthropic({
-    apiKey: options?.apiKey ?? process.env.ANTHROPIC_AUTH_TOKEN,
+    apiKey: options?.bearer ? null : options?.apiKey ?? process.env.ANTHROPIC_AUTH_TOKEN,
+    ...(options?.onlyProfileKey ? { authToken: options.bearer ? options.apiKey : null } : {}),
     baseURL: options?.baseURL ?? process.env.ANTHROPIC_BASE_URL,
     ...(options?.defaultHeaders ? { defaultHeaders: options.defaultHeaders } : {}),
   });
@@ -105,6 +118,8 @@ export function normalizeAnthropicBaseURL(baseURL: string): string {
 }
 
 export function getAnthropicClientForProfile(profile: {
+  environmentModel?: boolean;
+  anthropicBearer?: boolean;
   baseURL?: string;
   apiKey?: string;
   headers?: Record<string, string>;
@@ -124,10 +139,13 @@ export function getAnthropicClientForProfile(profile: {
     profile.apiKey ??
     process.env.ANTHROPIC_AUTH_TOKEN ??
     (baseURL ? "not-required" : undefined);
-  const key = `${baseURL ?? ""}|${apiKey ?? ""}|${headersCacheKey(defaultHeaders)}`;
+  const onlyProfileKey = profile.environmentModel === true;
+  const key = `${baseURL ?? ""}|${apiKey ?? ""}|${headersCacheKey(defaultHeaders)}|${onlyProfileKey}|${Boolean(profile.anthropicBearer)}`;
   const cached = profileClientCache.get(key);
   if (cached) return cached;
   const client = getAnthropicClient({
+    onlyProfileKey,
+    bearer: profile.anthropicBearer,
     ...(apiKey ? { apiKey } : {}),
     ...(baseURL ? { baseURL } : {}),
     ...(defaultHeaders ? { defaultHeaders } : {}),

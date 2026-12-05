@@ -269,6 +269,32 @@ try {
   const disk = await fs.readFile(path.join(home, "settings.json"), "utf8"); assert(!disk.includes(secret)); assert.equal(JSON.parse(disk).sentinel, "preserve");
   assert((await get("/api/models")).models.some((m: any) => m.id === "new-model" && m.available));
   const publicConfig = await get("/api/customize/models"); assert(!JSON.stringify(publicConfig).includes(secret));
+  const previousSession = await post("/api/sessions", { model: "new-model", mode: "full" }, 201);
+  await fs.writeFile(path.join(home, ".env"), [
+    "CCAGENT_MAIN_MODEL=local-env-fixture",
+    "CCAGENT_MAIN_PROTOCOL=openai-chat",
+    `CCAGENT_MAIN_BASE_URL=http://127.0.0.1:${mockPort}/v1`,
+    `CCAGENT_MAIN_API_KEY=${secret}`,
+  ].join("\n"));
+  const preview = await get("/api/customize/local-services");
+  assert.equal(preview.envFile, path.join(home, ".env"));
+  assert.equal(preview.services.find((role: any) => role.id === "main").model, "local-env-fixture");
+  assert(!JSON.stringify(preview).includes(secret));
+  assert.equal((await get(`/api/sessions/${previousSession.sessionId}`)).model, "new-model");
+  await post("/api/customize/local-services", { enabled: true, envFile: preview.envFile });
+  const localModels = await get("/api/models");
+  assert.equal(localModels.localMode, true);
+  assert.deepEqual(localModels.models.map((profile: any) => profile.id), ["env:main"]);
+  assert.equal((await get(`/api/sessions/${previousSession.sessionId}`)).model, "env:main");
+  const beforeLocalTurn = requests.length;
+  await turn(previousSession.sessionId, "Run a turn using the local configuration.");
+  assert(requests.length > beforeLocalTurn);
+  assert(requests.slice(beforeLocalTurn).every(request => request.model === "local-env-fixture"));
+  const newLocalSession = await post("/api/sessions", { model: "env:main" }, 201);
+  assert.equal(newLocalSession.model, "env:main");
+  await post("/api/customize/local-services", { enabled: false });
+  assert.equal((await get(`/api/sessions/${previousSession.sessionId}`)).model, "new-model");
+  assert.equal((await get(`/api/sessions/${newLocalSession.sessionId}`)).model, "new-model");
   assert.equal((await post("/api/customize/model-test", { id: "new-model" })).reply, "OK");
   await post("/api/customize/settings", { language: "中文", mode: "plan", effortLevel: "medium", cleanupPeriodDays: 60, alwaysThinkingEnabled: false });
   assert.equal((await get("/api/customize/settings")).settings.language, "中文");

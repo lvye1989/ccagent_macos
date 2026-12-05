@@ -33,6 +33,7 @@ import {
   getSessionPaths,
 } from "../session/storage.js";
 import { getTaskMode, setTaskMode } from "../state/taskModeStore.js";
+import { ensureMemoryDirExists } from "../context/memory/memdir.js";
 import { startAccountFixture } from "./helpers/accountFixture.js";
 import { enterPlatformAccount } from "../platform/account.js";
 
@@ -89,6 +90,9 @@ function normalize(text: string): string {
   out = out.replace(/[✓⚠✗] Endpoint (reachable|not reachable)[^\n]*/g, "<ENDPOINT_PROBE>");
   // /doctor: API-auth-token status depends on the ambient environment — collapse it.
   out = out.replace(/[✓✗] (API auth token present|No API auth token)[^\n]*/g, "<AUTH_TOKEN>");
+  // Shell backends legitimately differ across Windows/macOS/Linux; keep the
+  // disabled/ready/blocked verdict while normalizing only its platform scope.
+  out = out.replace(/Scope: (?:Bash and PowerShell only;[^\n]*|Shell execution only;[^\n]*)/g, "Scope: <SHELL_ISOLATION_SCOPE>");
   // Project memory directories contain a hash of this run's temporary path.
   out = out.replace(/projects([\\/])[^\\/\n]+-[a-f0-9]{16}([\\/])memory/g, "projects$1<PROJECT>$2memory");
   // Empty command-output rows are formatted as `"  | "` for readability in
@@ -305,7 +309,20 @@ async function buildRecording(): Promise<string> {
 
   await section("context", async () => {
     const e = makeEngine(isolatedCwd, { initialMessages: SEED_MESSAGES });
-    return [await record(e, "/context")];
+    const usage = await record(e, "/context");
+    const summary = /Estimated used: ([\d,]+) \/ ([\d,]+) \([\d.]+%\)/.exec(usage);
+    assert.ok(summary, "Context usage lists used tokens and the context window");
+    const counts = new Map([...usage.matchAll(/^  \|   (.+?)\s+[█░]+\s+[\d.]+%\s+([\d,]+) tok$/gm)]
+      .map(([, label, count]) => [label!, Number(count!.replaceAll(",", ""))]));
+    const [used, window] = summary.slice(1).map(count => Number(count.replaceAll(",", "")));
+    const system = counts.get("System prompt");
+    assert.ok(system && counts.size === 5, "Context usage includes its five token buckets");
+    assert.equal(used, system + counts.get("AGENT.md + memory")! + counts.get("Tool definitions")! + counts.get("Conversation history")!);
+    assert.equal(window, used! + counts.get("Free space")!);
+    // The system prompt includes absolute runtime paths. Only its derived numbers vary by host.
+    return [usage
+      .replace(/^(  \|   (?:System prompt|Free space))\s+[█░]+\s+[\d.]+%\s+[\d,]+ tok$/gm, "$1 <PATH-DEPENDENT TOKEN ESTIMATE>")
+      .replace(/Estimated used: [\d,]+ \/ ([\d,]+) \([\d.]+%\)/, "Estimated used: <PATH-DEPENDENT TOKEN ESTIMATE> / $1")];
   });
 
   // doctor (network probe normalized away) ------------------------------------
@@ -396,6 +413,8 @@ async function buildRecording(): Promise<string> {
   // memory --------------------------------------------------------------------
   await section("memory", async () => {
     const memCwd = await mkdtemp(path.join(tmpRoot, "mem-"));
+    // /memory is read-only. Seed the existing index that the picker scenario exercises.
+    await ensureMemoryDirExists(memCwd);
     registerPathReplacement(memCwd, "<MEMCWD>");
     const e = makeEngine(memCwd);
     return [
@@ -466,7 +485,7 @@ async function main(): Promise<void> {
 
   let golden: string;
   try {
-    golden = (await readFile(GOLDEN_PATH, "utf8")).replace(/\r\n/g, "\n");
+    golden = (await readFile(GOLDEN_PATH, "utf8")).replace(/\r\n/g, "\n").trimEnd();
   } catch {
     process.stderr.write(
       `\u001b[31m[error]\u001b[0m no golden file found at ${GOLDEN_PATH}.\n` +

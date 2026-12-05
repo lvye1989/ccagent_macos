@@ -13,6 +13,7 @@
  * `streamGenerateContent?alt=sse` stream natively, preserving signatures + ids.
  */
 
+import { assembleStreamResult } from "../streamResult.js";
 import type { StreamRequestParams, StreamResult } from "../streaming.js";
 import type {
   ContentBlock,
@@ -331,7 +332,7 @@ export async function* assembleGemini(
   }
 
   const hasToolUse = contentBlocks.some((b) => b.type === "tool_use");
-  const stopReason = hasToolUse ? "tool_use" : normalizeStopReason(rawStopReason);
+  const stopReason = normalizeStopReason(rawStopReason, hasToolUse);
   yield { type: "message_done", stopReason, usage };
 
   writeStreamDebug("provider_assembled", {
@@ -340,9 +341,5 @@ export async function* assembleGemini(
     blockCount: contentBlocks.length,
   });
 
-  return {
-    assistantMessage: { role: "assistant", content: contentBlocks },
-    usage,
-    stopReason,
-  };
+  return assembleStreamResult(contentBlocks, usage, stopReason);
 }

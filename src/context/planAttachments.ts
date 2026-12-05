@@ -133,6 +133,7 @@ function countPlanAttachmentsSinceLastExit(messages: readonly MessageParam[]): n
 export function getPlanModeAttachment(
   messages: readonly MessageParam[],
   planFilePath: string,
+  entering = false,
 ): MessageParam | null {
   const turnsSince = countHumanTurnsSinceLastAttachment(messages);
 
@@ -140,7 +141,7 @@ export function getPlanModeAttachment(
   const hasAnyAttachment = messages.some(
     (m) => m.role === "user" && typeof m.content === "string" && m.content.includes(PLAN_ATTACHMENT_MARKER),
   );
-  if (!hasAnyAttachment) {
+  if (entering || !hasAnyAttachment) {
     return { role: "user", content: buildFullPlanModeText(planFilePath) };
   }
 

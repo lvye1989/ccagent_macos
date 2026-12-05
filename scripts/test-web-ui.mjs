@@ -31,6 +31,7 @@ modelFile.openUrl = `/api/sessions/${sessionId}/model-files/${modelFile.id}/open
 const removableSessionId = "33333333-3333-4333-8333-333333333333";
 let recentSessions = [{ sessionId, firstPrompt: "保留的历史任务" }, { sessionId: removableSessionId, firstPrompt: "待删除任务" }];
 let sessionMode = "default", failUpload = false, failSubmit = false, effortLevel = "", useCreationSnapshot = true;
+let pendingModeSave;
 let recoveredSessionSnapshot = null;
 let failSessionSnapshotReads = 0;
 let failSessionSnapshotStatus = 503;
@@ -55,6 +56,32 @@ const files = [
   { path: "other.bin", name: "other.bin", size: 20, format: "binary" },
 ];
 let officialConfigured = false, selectedOfficialRoles = {}, officialFallback = false, officialAuxiliaryEnabled = false, officialDefaultModel = '';
+const envFiles = [String.raw`C:\fixture-account\.env`, String.raw`C:\offline-project\.env`];
+const envMain = { id: "local-env-main", label: "本机 .env · Fixture", model: "fixture-env", available: true, managedByEnvironment: true };
+const envServiceRows = [
+  ["main", "任务主模型", "openai-chat", ["CCAGENT_MAIN_MODEL", "CCAGENT_MAIN_PROTOCOL", "CCAGENT_MAIN_API_KEY"]],
+  ["image", "读图", "Qwen", ["QWEN_MODEL"]],
+  ["decision", "决策", "Jev", ["JEV_MODEL"]],
+  ["search", "搜索", "Tavily", ["TAVILY_API_KEY"]],
+  ["voice", "语音合成", "DashScope", ["QWEN_TTS_MODEL"]],
+  ["liveTranslate", "实时翻译", "DashScope", ["QWEN_LIVETRANSLATE_MODEL"]],
+  ["imageGeneration", "图像生成", "官方服务", []],
+];
+let envEnabled = false, envFile = envFiles[0];
+const configuredEnvFields = new Map();
+let envImageRoute = "flare";
+const localOptions = {
+  main: [{ id: "catalog-custom", name: "自定义公司模型", provider: "custom", protocol: "openai-chat", model: "custom-model", source: "catalog", values: { CCAGENT_MAIN_MODEL: "custom-model", CCAGENT_MAIN_PROTOCOL: "openai-chat" }, requiresEndpoint: true }],
+  search: [
+    { id: "company-search", name: "公司搜索", provider: "tavily", protocol: "tavily", model: "tavily-search", source: "catalog", values: { WEB_SEARCH_ADAPTER: "tavily" } },
+    { id: "bocha", name: "博查", provider: "bocha", protocol: "bocha", model: "bocha", source: "preset", values: { WEB_SEARCH_ADAPTER: "bocha" } },
+  ],
+  imageGeneration: [
+    { id: "flare", name: "Flare 文生图", provider: "kie", protocol: "kie-images", model: "gpt-image-2-5-flare-text-to-image", source: "catalog", values: {} },
+    { id: "sunburst", name: "Sunburst 图生图", provider: "kie", protocol: "kie-images", model: "gpt-image-2-5-sunburst-image-to-image", source: "catalog", values: {} },
+    { id: "closed", name: "Sunburst 文生图", provider: "kie", protocol: "kie-images", model: "gpt-image-2-5-sunburst-text-to-image", source: "preset", disabled: true, values: {} },
+  ],
+};
 let adminPermissions = [], failAccess = false, pendingAccess = null;
 const catalogRevision = '11111111-1111-4111-8111-111111111111';
 const defaultOfficialRoute = { id: 'fixture-default', name: '默认服务测试', service: 'chat', protocol: 'openai-responses', pricing: { version: 1, currency: 'CNY', markup: '1.3', sourceUrl: 'https://example.invalid/pricing', definition: { rates: [{ metric: 'requests', price: '1', unitQuantity: '1' }], tariff: { kind: 'constant' } } }, limits: { fallbackEnabled: true, fallbackRouteId: 'fixture-backup' } };
@@ -77,8 +104,16 @@ globalThis.fetch = async (route, options = {}) => {
     if (failSessionSnapshotReads > 0) { failSessionSnapshotReads--; const error = new Error("Fixture snapshot unavailable"); error.status = failSessionSnapshotStatus; throw error; }
     data = recoveredSessionSnapshot || { sessionId, mode: sessionMode, model: "fixture", messages: [], team: "off", busy: false };
   }
-  else if (route === `/api/sessions/${sessionId}/mode`) { sessionMode = payload.mode; data = {}; }
-  else if (route === `/api/sessions/${sessionId}/messages`) { if (failSubmit) throw new Error("Fixture submit failure"); data = { accepted: true }; }
+  else if (route === `/api/sessions/${sessionId}/mode`) {
+    if (pendingModeSave) await pendingModeSave;
+    sessionMode = payload.mode;
+    data = { mode: sessionMode };
+  }
+  else if (route === `/api/sessions/${sessionId}/messages`) {
+    if (failSubmit) throw new Error("Fixture submit failure");
+    if (payload?.resumeTurnId === "already-resumed") return { status: 409, ok: false, json: async () => ({ code: "STALE_RESUME", error: "任务状态已更新" }) };
+    data = { accepted: true };
+  }
   else if (route === `/api/sessions/${sessionId}/interrupt`) data = { interrupted: true };
   else if (route === modelFile.openUrl) data = { opened: true };
   else if (route === "/api/composer-tools") data = { commands: [{ name: "test-skill", description: "Fixture skill", kind: "技能" }, { name: "help", description: "Help", kind: "命令" }] };
@@ -93,7 +128,26 @@ globalThis.fetch = async (route, options = {}) => {
   else if (route.startsWith("/api/visualization?")) data = { workspace: "C:\\offline-project", datasets: [] };
   else if (route.startsWith("/api/workspaces/browse")) data = { path: "C:\\offline-project", parent: null, breadcrumbs: [], folders: [], total: 0 };
   else if (route === "/api/changes") data = { files: [] };
-  else if (route === "/api/models") data = { defaultModel: "ccagent:qwen-vision", models };
+  else if (route === "/api/models") data = { defaultModel: envEnabled ? envMain.id : "ccagent:qwen-vision", localMode: envEnabled, localMain: envEnabled, models: envEnabled ? [envMain] : models };
+  else if (route === "/api/customize/local-services") {
+    if (payload?.op === "configure") {
+      for (const [name, value] of Object.entries(payload.values)) {
+        if (value === null) configuredEnvFields.delete(name); else configuredEnvFields.set(name, value);
+      }
+    } else if (payload?.op === "select-image-route") {
+      envImageRoute = payload.id;
+    } else if (payload && !payload.op) {
+      envEnabled = payload.enabled;
+      if (envEnabled) envFile = payload.envFile;
+    }
+    const displayed = payload?.envFile || envFile;
+    data = { enabled: envEnabled, activeFile: envEnabled ? envFile : undefined, envFile: displayed, envFiles, localOverrides: ["main"], mainHandle: envMain.id, writable: true, usesAccountOverrides: displayed === envFiles[1],
+      configuredVariables: [...configuredEnvFields.keys()],
+      modelOptions: localOptions,
+      fields: { main: [{ name: "CCAGENT_MAIN_MODEL", label: "主模型", type: "text" }, { name: "CCAGENT_MAIN_PROTOCOL", label: "协议", type: "select", options: ["openai-chat"] }, { name: "CCAGENT_MAIN_BASE_URL", label: "地址", type: "url" }],
+        search: [{ name: "WEB_SEARCH_ADAPTER", label: "搜索服务", type: "select", options: ["tavily", "bocha", "bing"] }, { name: "TAVILY_API_KEY", label: "Tavily API Key", type: "password" }] },
+      services: envServiceRows.map(([id, label, protocol, variables]) => ({ id, label, protocol, variables, routeId: id === "imageGeneration" ? envImageRoute : undefined, source: id === "imageGeneration" ? "official" : "environment", ready: id === "main" || id === "imageGeneration" || (id === "search" && configuredEnvFields.has("TAVILY_API_KEY")), model: id === "main" && displayed === envFiles[1] ? "project-model" : "", endpoint: id === "main" ? "http://127.0.0.1:8080/v1" : undefined, detail: id === "main" ? "请选择支持工具调用的模型。" : "" })) };
+  }
   else if (route === '/api/customize/official-services') {
     if (failAccess) throw new Error('Fixture permission lookup unavailable');
     if (pendingAccess) return pendingAccess;
@@ -124,6 +178,10 @@ globalThis.fetch = async (route, options = {}) => {
     if (failAccess) throw new Error('Fixture permission lookup unavailable');
     if (pendingAccess) return pendingAccess;
     data = { origin: 'https://ccagent.example.invalid', user: { id: 'offline-ui-user' }, permissions: [...adminPermissions] };
+  }
+  else if (route === '/api/account/setup') {
+    if (!adminPermissions.includes('settings.write')) return { status: 403, ok: false, json: async () => ({ error: '没有修改权限' }) };
+    data = { origin: payload.origin, changed: false };
   }
   else if (route === '/api/account/bridge') data = { ticket: 'T'.repeat(43), expiresAt: new Date(Date.now() + 30000).toISOString(), userId: 'offline-ui-user', origin: 'https://ccagent.example.invalid' };
   else if (route === "/api/agents") data = { agents: [agent] };
@@ -214,6 +272,23 @@ try {
   const startedAt = new Date(Date.now() - 125000).toISOString();
   const emit = (event) => lastEventSource.onmessage({ data: JSON.stringify(event) });
   emit({ type: "turn_started", turnId: executionId, startedAt });
+  const selectMode = (id, mode) => {
+    assert.equal($(id).disabled, false);
+    $(id).value = mode;
+    $(id).dispatchEvent(new window.Event("change", { bubbles: true }));
+  };
+  assert.equal($("thread-model-select").disabled, true, "Only permission changes become available during a running turn");
+  let rejectSave;
+  pendingModeSave = new Promise((resolve, reject) => { rejectSave = reject; });
+  selectMode("thread-mode-select", "plan");
+  assert.equal($("thread-mode-select").disabled, true, "Consecutive changes cannot race the pending save");
+  rejectSave(new Error("Fixture rejected permission change"));
+  await settle(); pendingModeSave = undefined;
+  assert.equal($("thread-mode-select").value, sessionMode, "A rejected live change restores the last acknowledged mode");
+  selectMode("thread-mode-select", "full");
+  await settle();
+  assert.equal(sessionMode, "full");
+  assert.equal($("thread-input").disabled, true, "A permission update does not unlock, stop or resubmit the active turn");
   assert.equal(document.querySelectorAll(".turn-active").length, 1, "A team continuation without a user event still shows its real elapsed time");
   emit({ type: "execution_state", execution: { id: executionId, startedAt, completedAt: null, reason: null, tools: [] }, serverTime: new Date().toISOString() });
   emit({ type: "user", text: "展示真实执行状态" });
@@ -226,7 +301,9 @@ try {
   assert.equal(liveSlot.querySelectorAll(".tool-card").length, 1, "Only the current call occupies the live slot");
   assert.equal(firstHistory.open, false, "Call history starts collapsed");
   assert.equal(firstHistory.hidden, true, "No empty history control appears for the only running call");
-  assert($("thread-progress").classList.contains("hidden"), "The live slot replaces the duplicate bottom progress indicator");
+  assert.equal($("thread-progress").nextElementSibling, $("thread-form"), "Tool activity sits immediately above the composer");
+  assert(!$("timeline").contains($("thread-progress")), "Scrolling the conversation leaves progress in view");
+  assert(!$("thread-progress").classList.contains("hidden"), "The composer shows live tool calls even with an execution node");
   const runningExecution = { id: executionId, startedAt, completedAt: null, reason: null, tools: [{ id: "read-state", name: "Read", startedAt, completedAt: null }] };
   emit({ type: "execution_state", execution: runningExecution, serverTime: new Date(Date.now() + 60000).toISOString() });
   assert.equal(document.querySelectorAll(".turn-activity").length, 1, "Reconnect updates the existing turn header");
@@ -301,6 +378,24 @@ try {
   assert.equal(document.querySelectorAll(".turn-active").length, 0);
   assert.equal([...document.querySelectorAll(".turn-outcome")].at(-1).textContent, "未完成", "Worker recovery does not invent a completed execution");
   assert.match($("thread-status-label").textContent, /上次执行未完成/);
+  const quotaFailure = { step: 26, source: "gateway", code: "KEY_LIMIT_EXCEEDED", httpStatus: 402, requestId: sessionId };
+  emit({ type: "execution_state", execution: null, lastTurnReason: "model_error", lastTurnFailure: quotaFailure, resumableTurnId: executionId });
+  assert.match($("thread-status-label").textContent, /模型回复中断/);
+  assert.match($("thread-status-detail").textContent, /Key 的剩余额度不足.*第 26 次模型请求.*HTTP 402.*KEY_LIMIT_EXCEEDED/);
+  assert.ok($("thread-status-detail").textContent.includes(sessionId));
+  assert.equal($("thread-continue").hidden, false);
+  const beforeContinue = calls.length;
+  await click("#thread-continue");
+  await click("#thread-continue");
+  const resumes = calls.slice(beforeContinue).filter(call => call.route === `/api/sessions/${sessionId}/messages`);
+  assert.equal(resumes.length, 1); assert.equal(resumes[0].payload.resumeTurnId, executionId);
+  emit({ type: "execution_state", execution: null, lastTurnReason: "model_error",
+    lastTurnFailure: { step: 26, requestId: sessionId, source: "unknown", legacy: true, billingStatus: "unverified" }, resumableTurnId: "previous-version-turn" });
+  assert.equal($("thread-continue").textContent, "核对后继续");
+  assert.match($("thread-status-detail").textContent, /核对原调用.*扣费状态/);
+  emit({ type: "execution_state", execution: null, lastTurnReason: "model_error", lastTurnFailure: { step: 26, requestId: sessionId }, resumableTurnId: null });
+  assert.equal($("thread-continue").hidden, true);
+  assert.doesNotMatch($("thread-status-detail").textContent, /余额|HTTP 402/);
   const recoveryHistory = [...document.querySelectorAll(".tool-history")].at(-1);
   assert.equal(recoveryHistory.open, false);
   assert.match(recoveryHistory.querySelector("summary").textContent, /1 项需关注/, "Incomplete results stay discoverable without expanded rows");
@@ -311,10 +406,17 @@ try {
   const detailedSlot = [...document.querySelectorAll(".turn-live-tool")].at(-1);
   assert.match(detailedSlot.querySelector(".tool-command").textContent, /Get-Content.*<literal>/);
   assert.equal(detailedSlot.querySelector("literal"), null);
+  assert.match($("thread-status-detail").textContent, /Get-Content.*<literal>/);
+  assert.equal($("thread-status-detail").querySelector("literal"), null);
   emit({ type: "tool_done", id: "command-progress", name: "PowerShell" });
   emit({ type: "tool_start", id: "image-progress", name: "GenerateImage", summary: "绘制公园效果图" });
   emit({ type: "tool_progress", id: "image-progress", name: "GenerateImage", detail: "后台正在生成图片" });
   assert.match(detailedSlot.querySelector(".tool-progress-text").textContent, /正在生成图片/);
+  assert.equal($("thread-status-detail").textContent, "后台正在生成图片");
+  emit({ type: "notice", tone: "info", message: "正在重试连接 <example>" });
+  assert.equal($("thread-status-detail").textContent, "正在重试连接 <example>");
+  emit({ type: "tool_progress", id: "image-progress", name: "GenerateImage", detail: "已恢复，正在接收图片" });
+  assert.equal($("thread-status-detail").textContent, "已恢复，正在接收图片");
   assert.equal(detailedSlot.querySelectorAll(".tool-card").length, 1);
   const imageRecord = { request_id: "22222222-2222-4222-8222-222222222222", files: [{ relativePath: "output/images/效果图.png" }, { relativePath: "../outside.png" }, { relativePath: "https://invalid.test/a.png" }, { relativePath: "javascript:alert.png" }] };
   const imageResult = { type: "tool_result", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "image-progress", content: "```ccagent-image-result\n" + JSON.stringify(imageRecord) + "\n```" }] } };
@@ -326,6 +428,8 @@ try {
   emit({ type: "turn_complete", reason: "completed" });
   emit({ type: "tool_progress", id: "image-progress", name: "GenerateImage", detail: "迟到事件" });
   assert.equal(detailedSlot.hidden, true);
+  assert($("thread-progress").classList.contains("hidden"), "Successful completion clears the live strip");
+  assert.equal($("thread-status-detail").textContent, "");
   assert(![...document.querySelectorAll(".tool-progress-text")].some(node => node.textContent === "迟到事件"));
   assert.equal([...document.querySelectorAll(".tool-history")].at(-1).open, false);
   console.log("Detailed progress/image DOM: literal command summary, shared slot, actual stages, late callback guard, image previews, safe paths and replay deduplication passed.");
@@ -421,10 +525,25 @@ try {
   assert(!$("timeline").textContent.includes("过期连接不能写入"));
   assert(!$("interaction-overlay").classList.contains("hidden"));
   assert.match($("interaction-title").textContent, /Write/);
+  assert.equal($("interaction-mode-select").value, sessionMode, "A restored approval shows the authoritative session permission");
+  const beforeApprovalChange = calls.length;
+  const approvalMode = sessionMode === "plan" ? "default" : "plan";
+  selectMode("interaction-mode-select", approvalMode);
+  await settle();
+  assert.deepEqual(calls.slice(beforeApprovalChange).map(call => call.route), [`/api/sessions/${sessionId}/mode`], "Changing mode in the approval dialog does not post an approval decision");
+  assert.equal($("thread-mode-select").value, approvalMode);
   staleSource.onmessage({ data: JSON.stringify({ type: "turn_complete", reason: "completed" }) });
   assert.equal($("stop-button").classList.contains("hidden"), false, "A stale source cannot complete the recovered active task");
-  emit({ type: "interaction_resolved" });
-  emit({ type: "turn_complete", reason: "completed" });
+  emit({ type: "interaction_resolved", id: "obsolete-approval" });
+  assert(!$("interaction-overlay").classList.contains("hidden"), "A stale approval response cannot close a newer prompt");
+  emit({ type: "interaction_resolved", id: "recovered-approval" });
+  emit({ type: "turn_complete", reason: "model_error", lastTurnFailure: quotaFailure, resumableTurnId: "already-resumed" });
+  recoveredSessionSnapshot = { ...recoveredSessionSnapshot, busy: false, pending: null, execution: null, lastTurnReason: "completed", resumableTurnId: null };
+  const beforeStaleResume = calls.length;
+  await click("#thread-continue"); await settle();
+  assert.equal(calls.slice(beforeStaleResume).filter(call => call.route.endsWith("/messages")).length, 1);
+  assert.equal(calls.slice(beforeStaleResume).filter(call => call.route === `/api/sessions/${sessionId}`).length, 1, "A stale tab reloads the authoritative session without resubmitting");
+  assert.equal($("thread-continue").hidden, true);
   await click('[data-customize-view="agents"]');
   const backgroundRecoveryUrl = location.href;
   recoveredSessionSnapshot = { ...recoveredSessionSnapshot, busy: false, pending: null, execution: null };
@@ -514,6 +633,78 @@ try {
   assert.equal($('editor-title').textContent, '接入大模型');
   $("edit-model-id").value = "new-ui-model"; $("edit-model-name").value = "new-model"; $("edit-model-url").value = "https://example.test/v1"; $("edit-model-key").value = "fake-ui-key";
   await click(action("保存模型")); assert([...$("home-model").options].some((o) => o.value === "new-ui-model"), "Saved model updates home selector");
+  assert(!$("settings-content").textContent.includes("使用本机 .env"));
+  const beforePreview = calls.length;
+  await click('[data-setting="local"]');
+  assert.equal(document.querySelector(".settings-nav .selected").dataset.setting, "local");
+  assert.equal($("settings-content").querySelector("h1").textContent, "本机环境配置");
+  assert(calls.slice(beforePreview).some(call => call.route.endsWith("/local-services") && !call.payload), "Entering the page reads the environment automatically");
+  assert(!$("settings-content").textContent.includes("读取本机 .env"));
+  assert.match($("settings-content").textContent, /当前使用默认模型来源/);
+  assert.deepEqual([...$("local-services-file").options].map(o => o.value), envFiles);
+  assert.deepEqual([...document.querySelectorAll(".local-service h3")].map(h => h.firstChild.textContent), envServiceRows.map(row => row[1]));
+  assert.match($("settings-content").textContent, /http:\/\/127\.0\.0\.1:8080\/v1/);
+  assert(!$("settings-content").textContent.includes("CCAGENT_MAIN_API_KEY"));
+  const localRows = [...$("settings-content").querySelectorAll(".local-service")];
+  assert.equal(localRows.at(-1).querySelectorAll("button").length, 1, "The cloud image row has one configuration entry");
+  assert(!localRows.at(-1).textContent.includes("官方服务云端"));
+  assert(!localRows[1].textContent.includes("Qwen"), "Unavailable rows do not display model or protocol placeholders");
+  assert.equal($("settings-content").querySelectorAll("input").length, 0, "Environment secrets stay on the host");
+  const existingThreadModel = $("thread-model-select").value;
+  $("local-services-file").value = envFiles[1];
+  $("local-services-file").dispatchEvent(new window.Event("change", { bubbles: true })); await settle();
+  assert.equal(envEnabled, false, "Preview does not activate or switch the source");
+  assert.equal(envFile, envFiles[0], "Preview does not change the saved path");
+  assert.match(document.querySelector(".local-service-list").textContent, /project-model/);
+  assert.deepEqual(calls.filter(c => c.route.endsWith("/local-services")).at(-1).payload, { op: "preview", envFile: envFiles[1] });
+  const localButton = title => [...$("settings-content").querySelectorAll("button")].find(b => b.textContent === title || b.getAttribute("aria-label") === title);
+  await click(localButton("同步账户模型目录"));
+  assert.deepEqual(calls.filter(c => c.payload?.op === "refresh-catalog").at(-1).payload, { op: "refresh-catalog", envFile: envFiles[1] });
+  await click(localButton("配置任务主模型"));
+  $("local-model-option").value = "0"; $("local-model-option").dispatchEvent(new window.Event("change"));
+  assert.equal($("local-field-CCAGENT_MAIN_MODEL").value, "custom-model");
+  assert.equal($("local-field-CCAGENT_MAIN_PROTOCOL").value, "openai-chat");
+  await click(action("保存功能配置")); assert.match($("editor-error").textContent, /API 地址/); await click("#editor-close");
+  await click(localButton("配置图像生成"));
+  assert.equal([...$("local-model-option").options].find(o => o.textContent.includes("Sunburst 文生图")).disabled, true);
+  $("local-model-option").value = "1";
+  await click(action("保存图像路由"));
+  assert.equal(envImageRoute, "sunburst");
+  const openSearchSettings = () => click(localButton("配置搜索"));
+  await openSearchSettings();
+  assert.equal($("local-field-TAVILY_API_KEY").type, "password");
+  assert.deepEqual([...$("local-field-WEB_SEARCH_ADAPTER").options].map(option => option.value), ["", "tavily", "bocha", "bing"]);
+  $("local-model-supplier").value = "tavily"; $("local-model-supplier").dispatchEvent(new window.Event("change"));
+  assert.equal($("local-model-option").options.length, 2);
+  $("local-model-option").value = "0"; $("local-model-option").dispatchEvent(new window.Event("change"));
+  assert.equal($("local-field-WEB_SEARCH_ADAPTER").value, "tavily");
+  $("local-field-TAVILY_API_KEY").value = "fixture-only-search-key";
+  await click(action("保存功能配置"));
+  assert.deepEqual(calls.filter(c => c.payload?.op === "configure").at(-1).payload, { op: "configure", envFile: envFiles[1], values: { WEB_SEARCH_ADAPTER: "tavily", TAVILY_API_KEY: "fixture-only-search-key" } });
+  assert.equal($("local-field-TAVILY_API_KEY").value, "", "Saving clears the password input");
+  assert(!envEnabled, "Editing one service does not activate the whole source");
+  await openSearchSettings();
+  assert.equal($("local-field-TAVILY_API_KEY").value, "");
+  assert.match($("local-field-TAVILY_API_KEY").placeholder, /已配置/);
+  $("local-field-WEB_SEARCH_ADAPTER").value = "bing";
+  await click(action("保存功能配置"));
+  assert.deepEqual(calls.filter(c => c.payload?.op === "configure").at(-1).payload.values, { WEB_SEARCH_ADAPTER: "bing" }, "An empty password preserves the stored credential");
+  await click(localButton("切换至本地"));
+  assert.deepEqual(calls.filter(c => c.route.endsWith("/local-services") && c.payload).at(-1).payload, { enabled: true, envFile: envFiles[1] });
+  assert.equal($("home-model").value, envMain.id, "Applying .env refreshes the default for new chats");
+  assert.equal($("thread-model-select").value, envMain.id, "The existing conversation follows the local source");
+  assert.match($("settings-content").textContent, /图像生成云端/);
+  assert.match($("settings-content").textContent, /本机 .env 优先，云端补充/);
+  await click('[data-setting="models"]');
+  await click('[data-setting="local"]');
+  const appliedLocal = localButton("已切换至本地");
+  assert(appliedLocal && !appliedLocal.hidden && appliedLocal.disabled, "Reopening settings visibly identifies the active local configuration");
+  await click(localButton("恢复到官方服务"));
+  assert.deepEqual(calls.filter(c => c.route.endsWith("/local-services") && c.payload).at(-1).payload, { enabled: false });
+  assert.match($("settings-content").textContent, /当前使用默认模型来源/);
+  assert(localButton("切换至本地")?.disabled === false, "Restoring the source makes the switch available again");
+  assert.equal($("thread-model-select").value, existingThreadModel, "Restoring the source restores the conversation model");
+  assert.equal($("home-model").value, "fixture", "Turning off .env restores the earlier selection");
   await click('[data-setting="execution"]'); $("settings-mode").value = "auto";
   assert.equal($("settings-directories").tagName, "TEXTAREA");
   $("settings-directories").value = "C:\\交付 文件\\桌面输出\n\nD:\\项目\\验收";
@@ -657,13 +848,19 @@ try {
   console.log('Official service DOM: main-model change immediately swaps prices; Qwen tiers/thinking allowance, off-peak rates, exchange rate/source and disabled consent/default preservation passed.');
 
   const adminEntry = $('settings-admin-entry');
+  const localAdminEntry = $('settings-local-admin-entry');
   assert.equal(adminEntry.previousElementSibling.dataset.setting, 'import');
   assert.equal(adminEntry.hidden, true, 'Ordinary users have no administrator entry');
+  assert.equal(localAdminEntry.hidden, true);
+  await click(localAdminEntry);
+  assert.equal($('admin-account-origin'), null, 'Opening the local admin view still requires permissions');
+  await click('[data-setting="official"]');
   const beforeDenied = accountPopups.length;
   await click(adminEntry);
   assert.equal(accountPopups.length, beforeDenied, 'A forged click cannot open the admin bridge without permissions');
   adminPermissions = ['admin.read']; await click('[data-setting="official"]');
   assert.equal(adminEntry.hidden, false, 'Business admin permission enables the entry without requiring a platform Key');
+  assert.equal(localAdminEntry.hidden, true, 'Dashboard readers cannot edit the local service');
   accountGesture = true; adminEntry.click(); accountGesture = false; await settle();
   const adminPopup = accountPopups.at(-1), adminChannel = new URL(adminPopup.url).searchParams.get('channel');
   assert.equal(adminPopup.inGesture, true, 'Admin popup opens synchronously in the user gesture');
@@ -683,8 +880,23 @@ try {
   window.dispatchEvent(new window.Event('ccagent:account-changing'));
   resolveAccess({ ok: true, json: async () => ({ origin: 'https://ccagent.example.invalid', user: { id: 'offline-ui-user' }, permissions: ['admin.read'] }) }); await settle(); pendingAccess = null;
   assert.equal(adminEntry.hidden, true, 'An in-flight result cannot re-enable admin access after logout/account switching');
+  adminPermissions = ['admin.read', 'roles.write', 'settings.write']; await click('[data-setting="general"]');
+  assert.equal(localAdminEntry.hidden, false);
+  await click(localAdminEntry);
+  const connectionInput = $('admin-account-origin'), connectionForm = connectionInput.form;
+  assert.equal(connectionInput.value, 'https://ccagent.example.invalid');
+  assert.equal(connectionInput.type, 'url');
+  connectionForm.dispatchEvent(new window.Event('submit', { cancelable: true })); await settle();
+  assert.deepEqual(calls.filter(call => call.route === '/api/account/setup').at(-1).payload, {
+    origin: 'https://ccagent.example.invalid', expectedOrigin: 'https://ccagent.example.invalid', expectedUserId: 'offline-ui-user',
+  });
+  assert.match(connectionForm.querySelector('[role="status"]').textContent, /无需更改/);
   adminPermissions = [];
-  console.log('Admin entry DOM: ordering, ordinary-user denial, authenticated bridge, refreshed revocation, lookup failure and account-switch race passed.');
+  connectionForm.dispatchEvent(new window.Event('submit', { cancelable: true })); await settle();
+  assert.equal(localAdminEntry.hidden, true);
+  assert.equal(connectionInput.disabled, true);
+  assert.match(connectionForm.querySelector('[role="status"]').textContent, /没有修改权限/);
+  console.log('Admin settings DOM: cloud access, local connection settings, ordinary-user denial, permission revocation and account-switch race passed.');
 
   const beforeOfficialReads = calls.length;
   await click('[data-setting="official"]');
@@ -751,6 +963,9 @@ try {
   assert.equal(new URL(lastEventSource.url, location.href).searchParams.get("workspace"), projectA);
   slowChanges = true;
   $("activity-refresh").click(); await settle();
+  let resolveOldMode;
+  pendingModeSave = new Promise(resolve => { resolveOldMode = resolve; });
+  selectMode("thread-mode-select", $("thread-mode-select").value === "full" ? "auto" : "full");
   const beforeProjectSwitch = calls.length;
   async function switchProject(folder) {
     await click("#context-workspace");
@@ -774,6 +989,9 @@ try {
   assert(projectBBusy, `B submit failed: ${$("toast").textContent}; ${calls.slice(beforeProjectSwitch).map(call => call.route).join(",")}`);
   assert.equal(new URL(lastEventSource.url, location.href).searchParams.get("workspace"), projectB);
   lastEventSource.onmessage({ data: JSON.stringify({ type: "turn_started" }) });
+  resolveOldMode(); await settle(); pendingModeSave = undefined;
+  assert.equal($("thread-mode-select").value, "plan", "A late mode response from A cannot change B's active permission");
+  assert.equal($("thread-mode-select").disabled, false, "B can change its own mode independently");
   await switchProject(projectA);
   assert.equal(new URLSearchParams(location.search).get("session"), sessionId);
   assert.equal(new URLSearchParams(location.search).get("workspace"), projectA);
